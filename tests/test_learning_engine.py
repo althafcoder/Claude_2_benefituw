@@ -391,35 +391,33 @@ def test_zero_password_leakage():
 # Scenario 12: Saved Workbook Openpyxl Audit & SBU Reconciliation
 # -----------------------------------------------------------------------------
 def test_output_auditor_openpyxl_and_sbu():
-    """Verify saved Excel workbook inspection and Marsh-to-SBU row reconciliation."""
+    """Verify saved Excel workbook inspection and Marsh-to-SBU 1-to-1 reconciliation using approved templates."""
+    from datetime import date as _date
+    import census_config as C
+    from workbook_writer import save_marsh_workbook, save_sbu_workbook
+
     with tempfile.TemporaryDirectory() as tmp_dir:
         tmp_path = Path(tmp_dir)
         marsh_file = tmp_path / "Marsh_Test.xlsx"
         sbu_file = tmp_path / "SBU_Test.xlsx"
 
-        # Create dummy Marsh workbook
-        wb_m = openpyxl.Workbook()
-        ws_m = wb_m.active
-        ws_m.title = "Census"
-        ws_m.cell(row=1, column=1, value="Employee ID")
-        for r in range(2, 12):
-            ws_m.cell(row=r, column=1, value=f"EMP_{r}")
-            ws_m.cell(row=r, column=2, value=f"Name_{r}")
-        wb_m.save(marsh_file)
+        people = [
+            Person(
+                role="EE", first=f"First{i}", last=f"Last{i}", gender="M" if i % 2 else "F",
+                dob=_date(1985, 1, i), zip="28277", coverage="EE", cobra="N", plan="PPO 1000",
+            )
+            for i in range(1, 6)
+        ]
+        census = Census(people=people)
+        prospect = Prospect(company="Reconcile Co", state="NC", effective_date=_date(2027, 1, 1))
+        audit = {"src_employees": 5, "out_employees": 5, "src_dependents": 0, "out_dependents": 0, "missing_employees": 0}
 
-        # Create matching SBU workbook
-        wb_s = openpyxl.Workbook()
-        ws_s = wb_s.active
-        ws_s.title = "SBU Roster"
-        ws_s.cell(row=1, column=1, value="ID")
-        for r in range(2, 12):
-            ws_s.cell(row=r, column=1, value=f"EMP_{r}")
-            ws_s.cell(row=r, column=2, value=f"Name_{r}")
-        wb_s.save(sbu_file)
+        save_marsh_workbook(C.MARSH_TEMPLATE_PATH, marsh_file, census, prospect, {}, Findings(), audit)
+        save_sbu_workbook(C.SBU_TEMPLATE_PATH, sbu_file, census, prospect)
 
         auditor = OutputAuditor(run_id="run_audit_test")
         ok, errs = auditor.reconcile_marsh_to_sbu(marsh_file, sbu_file)
-        assert ok is True
+        assert ok is True, f"Expected clean Marsh-to-SBU reconciliation, got: {errs}"
         assert len(errs) == 0
 
 
@@ -630,15 +628,19 @@ def test_synthetic_end_to_end_demonstration():
             prospect = Prospect(company="Wonderland LLC", state="FL")
             routing = RoutingDecision(carrier=C.CARRIER_FLORIDA_BLUE, state="FL", is_florida=True)
 
-            # Generate dummy workbook in staging
+            # Generate real approved RAPT workbook in staging so OutputAuditor verifies actual saved template
+            from workbook_writer import save_rapt_workbook
             xlsx_path = attempt_dir / "RAPT_Census_Wonderland.xlsx"
-            wb = openpyxl.Workbook()
-            ws = wb.active
-            ws.title = "Census"
-            ws.cell(row=1, column=1, value="Employee ID")
-            ws.cell(row=2, column=1, value="EMP_1")
-            ws.cell(row=2, column=2, value="Alice Wonderland")
-            wb.save(xlsx_path)
+            save_rapt_workbook(
+                C.RAPT_TEMPLATE_PATH,
+                xlsx_path,
+                census,
+                prospect,
+                {},
+                Findings(),
+                {"src_employees": len(census.employees), "out_employees": len(census.employees),
+                 "src_dependents": 0, "out_dependents": 0, "missing_employees": 0},
+            )
 
             return {
                 "census": census,
@@ -1023,16 +1025,20 @@ def test_repair_case_17_match_percentage_0_percent_format_and_no_currency_leak()
         )
 
         wb = openpyxl.load_workbook(out_path)
-        ws = wb.active
-        # Header in row 14, first data row in row 15
-        match_cell = ws.cell(15, 14)  # Col N (14) = Match %
+        layout = C.resolve_template_layout(wb, "RAPT")
+        ws = wb[layout["census_sheet"]]
+        first_row = layout["first_data_row"]
+        cc = layout["comp_cols"]
+        match_cell = ws.cell(first_row, cc["match_pct"])  # Col S (19) = Match %
         assert match_cell.value == 1, f"Expected match_pct normalized value 1, got {match_cell.value}"
         assert match_cell.number_format == "0%", f"Expected format '0%', got {match_cell.number_format}"
         assert "$" not in match_cell.number_format, f"Currency format leaked into Match %: {match_cell.number_format}"
+        assert not match_cell.font.bold, "Match % data cell must not be bold"
 
-        # Invoice Name (Col 13) must be General format, not currency
-        inv_name_cell = ws.cell(15, 13)
-        assert "$" not in str(inv_name_cell.number_format), f"Currency format leaked into Col 13: {inv_name_cell.number_format}"
+        # Invoice Name (Col R = 18) must be General format, not currency
+        inv_name_cell = ws.cell(first_row, cc["inv_name"])
+        assert "$" not in str(inv_name_cell.number_format), f"Currency format leaked into Invoice Name: {inv_name_cell.number_format}"
+        assert not inv_name_cell.font.bold
 
         # Audit with OutputAuditor
         auditor = OutputAuditor(run_id="test_run")
@@ -1604,32 +1610,21 @@ def test_repair_case_25_name_mismatch_metric_and_summary_reflection():
     assert "- Name mismatches: 1" in exc_text
     assert "Jennifer Moon" in exc_text
 
-    # 4. Verify Summary sheet generation
+    # 4. Verify Summary Sheet Section 6 Discrepancy Summary reflection (Section 23)
     wb = openpyxl.Workbook()
     prospect = Prospect(company="Test Prospect", current_carrier="Cigna")
     write_summary_sheet(wb, census, prospect, F, audit, results=results)
-    ws = wb["Summary"]
+    ws = wb["Summary Sheet"]
 
-    found_name_mismatch_metric = False
-    name_mismatch_value = None
-    for r in range(1, 40):
-        metric_name = ws.cell(r, 1).value
-        if metric_name == "Number of Name Mismatches":
-            found_name_mismatch_metric = True
-            name_mismatch_value = ws.cell(r, 2).value
+    found_unresolved = False
+    for r in range(1, ws.max_row + 1):
+        dtype = str(ws.cell(r, 1).value or "")
+        who = str(ws.cell(r, 2).value or "")
+        detail = str(ws.cell(r, 4).value or "")
+        if "Unresolved Employee Match" in dtype and ("Jennifer Moon" in who or "Jennifer Moon" in detail):
+            found_unresolved = True
             break
-
-    assert found_name_mismatch_metric, "Number of Name Mismatches metric not found in Summary sheet"
-    assert name_mismatch_value == 1, f"Expected 1 name mismatch in Summary sheet, got {name_mismatch_value}"
-
-    # Verify Findings Notes section in Summary sheet includes the note
-    found_note = False
-    for r in range(1, 50):
-        val = str(ws.cell(r, 1).value or "")
-        if "Name Mismatch for Review" in val and "Jennifer Moon" in val:
-            found_note = True
-            break
-    assert found_note, "Name Mismatch for Review note not found in Summary sheet Findings Notes"
+    assert found_unresolved, "Unresolved Employee Match for Jennifer Moon not found in Summary Sheet Discrepancy Summary"
 
     # 5. Verify Learning Engine validator check passes
     from backend.router import RoutingDecision

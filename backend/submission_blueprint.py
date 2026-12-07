@@ -413,7 +413,7 @@ def build_submission_digest(docs: list[Any], max_total_chars: int = 42000) -> st
         raw_text = getattr(d, "text", "") or ""
         parts = [f"=== FILE {idx}: {name} (ext={ext}, tables={len(tables)}, chars={len(raw_text)}) ==="]
 
-        if ext in (".xlsx", ".xlsm", ".xls", ".csv") and tables:
+        if ext in (".xlsx", ".xlsm", ".xls", ".ods", ".csv") and tables:
             for tbl in tables[:6]:
                 df = getattr(tbl, "df", None)
                 if df is None or df.empty:
@@ -596,7 +596,16 @@ def validate_blueprint_dict(raw: Any, docs: Optional[list[Any]] = None) -> Submi
                 meaning = _clean_str(pair.get("meaning"))
                 if fld == "relationship" and meaning:
                     m_low = meaning.lower()
-                    if m_low.startswith(("dependent", "dependant")) or (
+                    m_head = re.split(r"\s*[\(\[\-–—:;]", m_low, maxsplit=1)[0].strip()
+                    if m_head in {"ee", "e", "emp", "employee", "self", "subscriber", "sub", "primary", "member", "insured", "owner"}:
+                        meaning = "Employee"
+                    elif m_head in {"dp", "domestic partner"}:
+                        meaning = "Domestic Partner"
+                    elif m_head in {"sp", "spouse", "wife", "husband"}:
+                        meaning = "Spouse"
+                    elif m_head in {"ch", "child", "son", "daughter"}:
+                        meaning = "Child"
+                    elif m_low.startswith(("dependent", "dependant")) or (
                         bool(re.search(r"\b(spouse|sp)\b", m_low) and re.search(r"\b(child|children|ch)\b", m_low))
                     ):
                         meaning = "Dependent"
@@ -774,7 +783,14 @@ execute deterministically across 100% of rows:
 3. "census_schemas": For every spreadsheet sheet that is an employee/dependent census table, return:
    - exact 0-based "header_row" index (matching the "Row N:" labels below),
    - exact 0-based "column_mappings" mapping canonical fields to column indices (matching "[col]=" labels),
+     NOTE: Only map a column to "waive_reason" when its populated values strictly signify medical waiver/decline
+     reasons on non-enrolled rows (e.g. "Medical Decline Reason"). Do NOT map a mixed coverage-source or Yes/No
+     column (such as "Insured by others" / "Current Insurer" that holds the employer name/acronym or "No" on
+     actively enrolled rows) to "waive_reason",
    - "value_maps" for any coded columns (relationship, gender, coverage — e.g. 1->Employee, 0->Dependent).
+     IMPORTANT: Each "meaning" in "value_maps" MUST be a short canonical label ONLY (e.g. "Employee", "Spouse",
+     "Child", "Domestic Partner", "Dependent", "M", "F", "EE", "ES", "EC", "FAM", "WO", "WP", "NE") with NO
+     parenthetical commentary, anomaly notes, or prose explanations.
 4. "email_facts": Extract every person-level fact stated in client/broker emails (terminations with effective
    dates, new hires, coverage notes, exclusions), even when phrased casually in natural language.
 5. "plan_links": Link any invoice billing plan codes (e.g. 0006-PPO) to canonical medical plan IDs (e.g. P621CHC)

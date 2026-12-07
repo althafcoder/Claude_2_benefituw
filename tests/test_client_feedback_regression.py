@@ -83,26 +83,39 @@ def test_most_used_plan_and_summary_census_plan_name_and_rapt_output(tmp_path: P
     save_rapt_workbook(C.TEMPLATE_PATH, out_xlsx, census, Prospect(company="Test Co", state="FL"), results, findings, audit)
 
     wb = openpyxl.load_workbook(out_xlsx)
-    ws = wb["Sheet1"]
-    # Find DP row -> Col G (7) must be "SP", Col F (6) must be 5 digits
-    dp_rows = [r for r in range(15, ws.max_row + 1) if ws.cell(r, 2).value == "Sam"]
-    assert len(dp_rows) == 1
-    assert ws.cell(dp_rows[0], 7).value == "SP"
-    assert ws.cell(dp_rows[0], 6).value == "33150"
+    assert tuple(wb.sheetnames) == C.RAPT_EXPECTED_SHEETS
+    ws = wb[C.RAPT_CENSUS_SHEET]
+    layout = C.resolve_template_layout(wb, "RAPT")
+    tc = layout["census_cols"]
+    cc = layout["comp_cols"]
+    first_row = layout["first_data_row"]
 
-    # Find Cara Lee row -> Col O (15) & Col R (18) must be RED font
-    cara_rows = [r for r in range(15, ws.max_row + 1) if ws.cell(r, 2).value == "Cara"]
+    # Find DP row -> Col G (relationship) must be "SP", Col F (zip) must be 5 digits
+    dp_rows = [r for r in range(first_row, ws.max_row + 1) if ws.cell(r, tc["first"]).value == "Sam"]
+    assert len(dp_rows) == 1
+    assert ws.cell(dp_rows[0], tc["relationship"]).value == "SP"
+    assert ws.cell(dp_rows[0], tc["zip"]).value == "33150"
+    assert not ws.cell(dp_rows[0], tc["relationship"]).font.bold
+
+    # Find Cara Lee row -> Most Used Plan populates census-side K & L in RED regular-weight font, leaving invoice X & Y blank
+    cara_rows = [r for r in range(first_row, ws.max_row + 1) if ws.cell(r, tc["first"]).value == "Cara"]
     assert len(cara_rows) == 1
     cr = cara_rows[0]
-    assert ws.cell(cr, 15).value == "INV PLAN ALPHA 100"
-    assert ws.cell(cr, 15).font.color.rgb.endswith(C.RED)
-    assert ws.cell(cr, 18).value == 750.0
-    assert ws.cell(cr, 18).font.color.rgb.endswith(C.RED)
+    assert ws.cell(cr, tc["plan"]).value == "INV PLAN ALPHA 100"
+    assert ws.cell(cr, tc["plan"]).font.color.rgb.endswith(C.RED)
+    assert not ws.cell(cr, tc["plan"]).font.bold
+    assert ws.cell(cr, tc["premium"]).value == 750.0
+    assert ws.cell(cr, tc["premium"]).font.color.rgb.endswith(C.RED)
+    assert not ws.cell(cr, tc["premium"]).font.bold
+    assert ws.cell(cr, cc["inv_plan"]).value is None
+    assert ws.cell(cr, cc["inv_premium"]).value is None
 
-    # Summary sheet must title the Plan Level Table with the census plan name
-    ws_sum = wb["Summary"]
+    # Summary Sheet must title Section 4 plan table with the census plan name (no legacy 'Plan Level Table' prefix)
+    ws_sum = wb[C.RAPT_SUMMARY_SHEET]
     summary_texts = [str(ws_sum.cell(r, 1).value or "") for r in range(1, ws_sum.max_row + 1)]
-    assert any("Plan Level Table - Census Plan Alpha" in t for t in summary_texts)
+    assert any("Census Plan Alpha" in t for t in summary_texts)
+    assert "Current Plan Enrollment and Rate Tables" in summary_texts
+    assert "Discrepancy Summary" in summary_texts
 
 
 def test_missing_information_docx_formatting(tmp_path: Path):

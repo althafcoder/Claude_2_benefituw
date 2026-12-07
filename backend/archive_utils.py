@@ -42,7 +42,7 @@ _IGNORE_PREFIXES = ("__macosx", "._", "~$")
 # Extensions that are OpenXML or other document formats (which internally use zip compression),
 # but must be parsed directly as documents, NEVER treated as archive packages.
 NON_ARCHIVE_EXTENSIONS = {
-    ".xlsx", ".xlsm", ".xlsb", ".xltx", ".xltm", ".xls",
+    ".xlsx", ".xlsm", ".xlsb", ".xltx", ".xltm", ".xls", ".ods",
     ".docx", ".docm", ".dotx", ".dotm", ".doc",
     ".pptx", ".pptm", ".ppt",
     ".pdf", ".csv", ".txt", ".eml", ".msg",

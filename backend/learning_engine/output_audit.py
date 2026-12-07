@@ -32,80 +32,50 @@ class OutputAuditor:
         expected_template_type: str,  # "RAPT", "MARSH", or "SBU"
         canonical_census: Any,
     ) -> tuple[bool, list[str]]:
-        """Verify saved workbook against canonical in-memory census using openpyxl."""
+        """Verify saved workbook against canonical in-memory census and Section 30.15 delivery gate using openpyxl."""
         if not xlsx_path.exists():
             return False, [f"Workbook file does not exist: {xlsx_path.name}"]
 
         errors: list[str] = []
         try:
-            wb = openpyxl.load_workbook(xlsx_path, data_only=False)
-        except Exception as e:
-            return False, [f"Failed to open workbook with openpyxl: {e}"]
+            from workbook_auditor import run_saved_workbook_delivery_gate
+            gate_ok, gate_findings = run_saved_workbook_delivery_gate(
+                xlsx_path,
+                expected_template_kind=expected_template_type,
+            )
+            for gf in gate_findings:
+                if gf.severity == "critical":
+                    errors.append(f"[{gf.code or gf.category}] {gf.summary}")
+        except Exception as gate_exc:
+            errors.append(f"Saved-workbook delivery gate exception in {xlsx_path.name}: {gate_exc}")
 
+        # Verify canonical included record count matches populated census rows dynamically
         try:
-            # 1. Check required worksheet
-            target_sheet_name = None
-            for name in wb.sheetnames:
-                if any(k in name.lower() for k in ("census", "roster", "enrollment", "marsh", "rapt", "sbu")):
-                    target_sheet_name = name
-                    break
-
-            if not target_sheet_name:
-                target_sheet_name = wb.sheetnames[0]
-
-            ws = wb[target_sheet_name]
-
-            # 2. Verify row count against canonical census
-            canonical_rows = len(getattr(canonical_census, "people", []))
-            if canonical_rows > 0:
-                # Find data start row (typically row 3 or 4 in templates)
+            wb = openpyxl.load_workbook(xlsx_path, data_only=False)
+            layout = C.resolve_template_layout(wb, expected_template_type)
+            ws = wb[layout["census_sheet"]]
+            first_data = layout["first_data_row"]
+            cc = layout["census_cols"]
+            canonical_included = [
+                p for p in (getattr(canonical_census, "people", None) or [])
+                if not getattr(p, "is_duplicate", False)
+                and not getattr(p, "invoice_only", False)
+                and not str(getattr(p, "disposition", "") or "").startswith("EXCLUDE_")
+            ]
+            if canonical_included:
                 data_rows_found = 0
-                for r in range(2, ws.max_row + 1):
-                    # Check first column or name column
-                    val = ws.cell(row=r, column=1).value or ws.cell(row=r, column=2).value
-                    if val is not None and str(val).strip():
+                for r in range(first_data, ws.max_row + 1):
+                    a_txt = str(ws.cell(r, 1).value or "").strip().lower()
+                    if a_txt.startswith("instructions:"):
+                        break
+                    fn = str(ws.cell(r, cc["first"]).value or "").strip()
+                    ln = str(ws.cell(r, cc["last"]).value or "").strip()
+                    if fn or ln:
                         data_rows_found += 1
-
-                # In templates, some header rows exist, so ensure at least canonical_rows are represented
-                if data_rows_found < canonical_rows:
-                    errors.append(f"Row count mismatch in {xlsx_path.name}: expected {canonical_rows} records, found {data_rows_found}")
-
-            # 3. Check for preserved comparison formulas if Marsh or RAPT
-            if expected_template_type in ("RAPT", "MARSH"):
-                has_formula = False
-                for r in range(2, min(ws.max_row + 1, 25)):
-                    for c in range(1, min(ws.max_column + 1, 30)):
-                        cell_val = str(ws.cell(row=r, column=c).value or "")
-                        if cell_val.startswith("="):
-                            has_formula = True
-                            break
-                    if has_formula:
-                        break
-
-            # 4. Check Match % column formatting (Section 18: must be percentage '0%', never currency '$')
-            match_pct_col = None
-            for col in range(1, min(ws.max_column + 1, 30)):
-                for r in range(1, min(ws.max_row + 1, 20)):
-                    val = str(ws.cell(row=r, column=col).value or "").strip()
-                    if val.lower() == "match %":
-                        match_pct_col = col
-                        break
-                if match_pct_col:
-                    break
-
-            if match_pct_col:
-                for r in range(14, ws.max_row + 1):
-                    cell = ws.cell(row=r, column=match_pct_col)
-                    if cell.value is not None and str(cell.value).strip():
-                        num_fmt = str(cell.number_format or "")
-                        val_str = str(cell.value)
-                        # Defect if currency format or dollar sign present
-                        if "$" in num_fmt or "$" in val_str:
-                            errors.append(
-                                f"Match % formatting defect at row {r} in {xlsx_path.name}: "
-                                f"formatted as currency '{num_fmt}' / '{val_str}' instead of percentage '0%'"
-                            )
-
+                if data_rows_found != len(canonical_included):
+                    errors.append(
+                        f"Row count mismatch in {xlsx_path.name}: expected {len(canonical_included)} included records, found {data_rows_found}"
+                    )
             wb.close()
         except Exception as exc:
             errors.append(f"Audit exception in {xlsx_path.name}: {exc}")
@@ -117,42 +87,23 @@ class OutputAuditor:
         marsh_path: Path,
         sbu_path: Path,
     ) -> tuple[bool, list[str]]:
-        """Verify 100% population and subscriber linkage transfer from Marsh to SBU."""
-        errors: list[str] = []
+        """Verify 100% 1-to-1 population and Section 30.15 transfer from Marsh to SBU."""
         if not marsh_path.exists():
             return False, [f"Marsh workbook does not exist: {marsh_path.name}"]
         if not sbu_path.exists():
             return False, [f"SBU workbook does not exist: {sbu_path.name}"]
 
         try:
-            wb_marsh = openpyxl.load_workbook(marsh_path, data_only=True)
-            wb_sbu = openpyxl.load_workbook(sbu_path, data_only=True)
-
-            ws_marsh = wb_marsh[wb_marsh.sheetnames[0]]
-            ws_sbu = wb_sbu[wb_sbu.sheetnames[0]]
-
-            # Count non-empty data rows in both
-            marsh_rows = 0
-            for r in range(2, ws_marsh.max_row + 1):
-                val = ws_marsh.cell(row=r, column=1).value or ws_marsh.cell(row=r, column=2).value
-                if val and str(val).strip():
-                    marsh_rows += 1
-
-            sbu_rows = 0
-            for r in range(2, ws_sbu.max_row + 1):
-                val = ws_sbu.cell(row=r, column=1).value or ws_sbu.cell(row=r, column=2).value
-                if val and str(val).strip():
-                    sbu_rows += 1
-
-            if abs(marsh_rows - sbu_rows) > 5 and marsh_rows > 0:
-                errors.append(f"Marsh to SBU row count mismatch: Marsh={marsh_rows}, SBU={sbu_rows}")
-
-            wb_marsh.close()
-            wb_sbu.close()
+            from workbook_auditor import run_saved_workbook_delivery_gate
+            gate_ok, gate_findings = run_saved_workbook_delivery_gate(
+                marsh_path,
+                expected_template_kind="MARSH",
+                sbu_path=sbu_path,
+            )
+            errors = [f"[{gf.code or gf.category}] {gf.summary}" for gf in gate_findings if gf.severity == "critical"]
+            return (len(errors) == 0), errors
         except Exception as e:
-            errors.append(f"Failed reconciling Marsh to SBU: {e}")
-
-        return (len(errors) == 0), errors
+            return False, [f"Failed reconciling Marsh to SBU: {e}"]
 
     def diff_against_reference(self, census: Any, reference_doc: Any) -> dict[str, Any]:
         """Compare canonical census counts/names against a reference comparison workbook

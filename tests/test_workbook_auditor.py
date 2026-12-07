@@ -77,9 +77,14 @@ def _make_marsh_wb(path: Path, *, corrupt_peo=False, corrupt_group_col=False,
     ws["G5"], ws["H5"] = "Current Carrier", "BCBSNC"
     ws["G6"], ws["H6"] = "Current PEO", "Paychex"
 
-    # Row 12 headers
+    # Row 12 headers (include legacy 'Invoice Group #' column when testing corrupt_group_col detection)
     base_hdrs = ["#", "First Name", "Last Name", "Gender", "DOB", "ZIP", "Member Type", "Medical Coverage", "COBRA", "Medical Plan Name"]
-    all_hdrs = base_hdrs + list(C.MARSH_COMPARISON_HEADERS)
+    comp_hdrs = [
+        "Invoice Employee Name", "Match %", "Invoice Group #", "Invoice Plan Name",
+        "Invoice Tier", "Invoice Status", "Comparison Result", "Notes",
+        "Invoice Premium", "Renewal Premium", "Census Monthly Premium", "Invoice Subscriber ID",
+    ]
+    all_hdrs = base_hdrs + comp_hdrs
     for col_i, h in enumerate(all_hdrs, start=1):
         ws.cell(12, col_i, h)
 
@@ -111,9 +116,8 @@ def _make_marsh_wb(path: Path, *, corrupt_peo=False, corrupt_group_col=False,
         ws.cell(r, 14, plan_v)
         ws.cell(r, 15, cov if cov != "WO" else None)
         ws.cell(r, 16, "A")
-        ws.cell(r, 17, plan_v)
-        ws.cell(r, 18, prem)
-        ws.cell(r, 20, "Match")
+        ws.cell(r, 17, "Match")
+        ws.cell(r, 19, prem)
         ws.cell(r, 22, None if corrupt_group_col else sub_id)
         r += 1
         if idx == 1:
@@ -128,7 +132,7 @@ def _make_marsh_wb(path: Path, *, corrupt_peo=False, corrupt_group_col=False,
             ws.cell(r, 8, None if blank_dep_cov else "EF")
             ws.cell(r, 9, None if blank_dep_cov else "N")
             ws.cell(r, 10, None if (blank_dep_cov or blank_plans) else "Blue Options PPO 1500")
-            ws.cell(r, 20, "Dependent")
+            ws.cell(r, 17, "Dependent")
             r += 1
 
     # Blank separator + invoice-only row
@@ -139,8 +143,8 @@ def _make_marsh_wb(path: Path, *, corrupt_peo=False, corrupt_group_col=False,
     ws.cell(r, 11, "USER, GHOST")
     ws.cell(r, 13, "111995999" if corrupt_group_col else "14179816")
     ws.cell(r, 15, "EE")
-    ws.cell(r, 18, 1200.00)
-    ws.cell(r, 20, "Invoice Employee Not Found In Census")
+    ws.cell(r, 17, "Invoice Employee Not Found In Census")
+    ws.cell(r, 19, 1200.00)
     ws.cell(r, 22, None if corrupt_group_col else "111995999")
 
     # Summary sheet

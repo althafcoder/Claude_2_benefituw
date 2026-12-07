@@ -39,6 +39,14 @@ extracted_text/*
 !extracted_text/.gitkeep
 New Opp - */
 Fw_ New Opp - */
+Fw New Opp - */
+02-12-2026/
+
+# Golden-set test runs, reports, and local machine case registries (PII/PHI & local paths)
+backend/golden_set/runs/
+backend/golden_set/runs_*/
+backend/golden_set/reports/
+backend/golden_set/cases*.json
 
 # Temporary scratch and test output folders
 backend/scratch_output/
@@ -71,6 +79,7 @@ learning_engine_data/feedback/*
 ~$*.doc
 ~$*.xls
 ~$*
+.~lock.*
 *.tmp
 *.temp
 *.bak

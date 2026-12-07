@@ -392,12 +392,83 @@ def coverage_code_inferred(v) -> bool:
     return bool(k) and k not in _COVERAGE_MAP and bool(std_coverage(v))
 
 
+_ACTIVE_MEDICAL_TIERS = {"EE", "ES", "EC", "FAM", "EF", "COUPLE"}
+_NON_WAIVER_REASON_TOKENS = {
+    "no", "n", "false", "0", "none", "n/a", "na", "not waived", "not applicable",
+    "enrolled", "active", "participating", "covered",
+}
+_EXPLICIT_WAIVER_REASON_RE = re.compile(
+    r"\b(waiv\w*|declin\w*|refus\w*|opt(?:ed|ing)?\s*out|non[\s\-]?medical\s+benefits?\s+only)\b",
+    re.I,
+)
+
+
+def is_effective_waive_reason(
+    waive_reason: str,
+    *,
+    coverage: str = "",
+    cov_raw: str = "",
+    plan: str = "",
+) -> bool:
+    """Return True only when ``waive_reason`` is genuine medical waiver evidence.
+
+    Dynamic, zero-hardcoding guard against mixed coverage-source / indicator columns
+    (e.g. 'Insured by others' containing the employer's own name/acronym or 'No' on
+    actively enrolled rows):
+      1. Negative / non-waiver tokens ('no', 'n', 'false', 'none', 'enrolled', 'active', etc.)
+         never signify a waiver.
+      2. When the source row explicitly carries an active medical coverage tier
+         (EE/ES/EC/FAM in ``cov_raw``) or an active medical plan (not NA/waiver text),
+         a non-waiver token in a secondary column (such as the employer acronym, carrier name,
+         or coverage source) must not override active medical enrollment to WO.
+    """
+    wr = clean(waive_reason)
+    if not wr:
+        return False
+    wr_low = wr.lower()
+    if wr_low in _NON_WAIVER_REASON_TOKENS:
+        return False
+
+    has_explicit_waiver_word = bool(_EXPLICIT_WAIVER_REASON_RE.search(wr))
+    raw_tier = std_coverage(cov_raw) if clean(cov_raw) else ""
+    if raw_tier in _ACTIVE_MEDICAL_TIERS and not has_explicit_waiver_word:
+        return False
+
+    plan_clean = clean(plan)
+    plan_low = plan_clean.lower()
+    has_active_plan = bool(
+        plan_clean
+        and plan_low not in ("na", "n/a", "none", "null", "0", "0.0", "w", "wo", "wp", "ne", "rc")
+        and not _EXPLICIT_WAIVER_REASON_RE.search(plan_clean)
+        and "waiting period" not in plan_low
+        and "not eligible" not in plan_low
+    )
+    if has_active_plan and not has_explicit_waiver_word:
+        return False
+
+    return True
+
+
 def std_relationship(v) -> str:
     s = clean(v).lower()
     if not s:
         return ""
-    if s in {"ee", "e", "emp", "employee", "self", "subscriber", "sub", "primary", "member", "s", "insured", "owner"}:
+    _EE_TOKENS = {"ee", "e", "emp", "employee", "self", "subscriber", "sub", "primary", "member", "s", "insured", "owner"}
+    if s in _EE_TOKENS:
         return "EE"
+
+    # Strip any trailing parenthetical/bracketed/colon commentary (e.g. Blueprint prose like
+    # "Employee (anomaly: ... points to his child ...)") before keyword scanning so explanatory
+    # words like "child" or "dependent" inside notes never invert the primary role.
+    head = re.split(r"\s*[\(\[\-–—:;]", s, maxsplit=1)[0].strip()
+    if head in _EE_TOKENS:
+        return "EE"
+    if head in {"dp", "domestic partner"}:
+        return "DP"
+    if head in {"sp", "spouse", "wife", "husband"}:
+        return "SP"
+    if head in {"ch", "child", "son", "daughter"}:
+        return "CH"
 
     if re.search(r"\b(domestic\s*partner|\bdp\b)\b", s) or s == "dp":
         return "DP"

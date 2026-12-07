@@ -273,6 +273,22 @@ def parse_renewal(doc: RawDoc) -> RenewalDoc:
             log.info("Extracted %d composite renewal rate(s) and %d current rate(s) across %d plan(s) from %s",
                      len(comp_ren), len(comp_cur), len({p for p, _ in comp_ren}), doc.name)
 
+    # 0. Deterministic Side-by-Side Renewal Workbook Parser (Section 13 & 19: Cost Analysis / Multi-Plan CURRENT vs RENEWAL)
+    if not rd.rates and doc.tables:
+        from rules.s19_premiums import parse_side_by_side_renewal_workbook
+        sbs = parse_side_by_side_renewal_workbook(doc)
+        if sbs["renewal_rates"]:
+            rd.rates.update(sbs["renewal_rates"])
+            rd.current_rates.update(sbs["current_rates"])
+            if sbs["effective"]:
+                rd.effective = sbs["effective"]
+            if sbs["termination"]:
+                rd.termination = sbs["termination"]
+            log.info(
+                "Extracted %d side-by-side renewal rate(s) (eff=%s, term=%s) from %s",
+                len(sbs["renewal_rates"]), rd.effective, rd.termination, doc.name,
+            )
+
     # 1. High-Fidelity Tabular Parsing for structured spreadsheet/CSV renewal rate tables first (0 tokens)
     if not rd.rates and doc.tables:
         for t in doc.tables:
@@ -414,18 +430,18 @@ def select_renewal(docs: list[RenewalDoc], invoice_end: Optional[date], invoice_
         return None, ["No renewal document was provided. Renewal Premiums were not populated."]
     ref = invoice_end or invoice_start
 
-    # Check if any document represents the current plan year with renewal > 90 days away
+    # Check if any document represents the CURRENT plan year (effective <= ref) with renewal > 90 days away.
+    # Never discard a valid future renewal (effective > ref) based on its next-year termination date (Section 13).
+    from rules.s19_premiums import is_current_year_renewal_over_90_days
     for d in docs:
-        if d.termination and ref:
+        if is_current_year_renewal_over_90_days(d.effective, d.termination, ref):
             import datetime
             renewal_date = d.termination + datetime.timedelta(days=1)
-            days_away = (renewal_date - ref).days
-            if days_away > 90:
-                s_str = f"{d.effective:%B %d, %Y}" if d.effective else "current plan year"
-                t_str = f"{d.termination:%B %d, %Y}"
-                r_str = f"{renewal_date:%B %d, %Y}"
-                findings.append(f"Current plan year is {s_str} through {t_str} with a renewal effective date of {r_str}. Renewal premiums are not required as the renewal is more than 90 days away.")
-                return None, findings
+            s_str = f"{d.effective:%B %d, %Y}" if d.effective else "current plan year"
+            t_str = f"{d.termination:%B %d, %Y}"
+            r_str = f"{renewal_date:%B %d, %Y}"
+            findings.append(f"Current plan year is {s_str} through {t_str} with a renewal effective date of {r_str}. Renewal premiums are not required as the renewal is more than 90 days away.")
+            return None, findings
 
     future = []
     for d in docs:

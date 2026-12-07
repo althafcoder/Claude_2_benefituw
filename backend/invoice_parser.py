@@ -302,7 +302,11 @@ _ANCILLARY_COL_RE = re.compile(
 )
 
 
-def _records_from_tables(doc: RawDoc, meta_out: dict[str, Any] | None = None) -> list[InvoiceRecord]:
+def _records_from_tables(
+    doc: RawDoc,
+    meta_out: dict[str, Any] | None = None,
+    all_docs: list[RawDoc] | None = None,
+) -> list[InvoiceRecord]:
     recs: list[InvoiceRecord] = []
     non_med_recs: list[InvoiceRecord] = []
     anc_totals: dict[str, float] = {}
@@ -314,7 +318,14 @@ def _records_from_tables(doc: RawDoc, meta_out: dict[str, Any] | None = None) ->
             continue
         c = hdr.columns
         has_name = any(k in c for k in ("full_name", "first_name", "last_name"))
-        has_prem = "premium" in c
+        from rules.s19_premiums import (
+            detect_pay_frequency_multiplier,
+            extract_contribution_deduction_premium,
+            find_contribution_deduction_columns,
+        )
+        contrib_cols = find_contribution_deduction_columns(hdr.labels)
+        freq_mult = detect_pay_frequency_multiplier(all_docs or [doc]) if contrib_cols else 1.0
+        has_prem = ("premium" in c) or bool(contrib_cols)
         has_cov = "coverage" in c
         if not (has_name and (has_prem or has_cov)):
             continue
@@ -353,6 +364,14 @@ def _records_from_tables(doc: RawDoc, meta_out: dict[str, Any] | None = None) ->
 
         current: Optional[InvoiceRecord] = None
         seen_subs: set[tuple] = set()
+        # Carry-forward subscriber identity for grouped multi-benefit bills where the employee's
+        # name/ID is printed once on their first benefit row (often Dental/Accident) and left blank
+        # on subsequent rows (e.g. Medical) for the same employee.
+        carry_first, carry_last, carry_raw, carry_sub_id = "", "", "", ""
+        plan_id_col = next(
+            (i for i, l in enumerate(hdr.labels) if norm_key(l) in ("planid", "plancode", "benefitcode") and i != c.get("plan")),
+            None,
+        )
         for _, s in body(t.df, hdr).iterrows():
             g = lambda f: s.iloc[c[f]] if f in c else None
             vals = [clean(v) for v in s.tolist()]
@@ -366,18 +385,39 @@ def _records_from_tables(doc: RawDoc, meta_out: dict[str, Any] | None = None) ->
                         gv = to_money(s.iloc[gross_col_idx])
                         if gv and gv > 0:
                             printed_gross_total = round(gv, 2)
+                carry_first = carry_last = carry_raw = carry_sub_id = ""
                 continue
+
+            # Update carry-forward identity BEFORE non-medical filtering so a grouped employee whose
+            # first line is Dental/Accident still lends their identity to their Medical line below.
+            row_f, row_l = clean(g("first_name")), clean(g("last_name"))
+            row_raw = ""
+            if row_f or row_l:
+                row_raw = f"{row_l}, {row_f}".strip(", ") if "full_name" not in c else clean(g("full_name"))
+            if "full_name" in c and clean(g("full_name")) and not (row_f and row_l):
+                row_raw = clean(g("full_name"))
+                row_f, row_l = split_full_name(row_raw)
+            row_sid = clean(g("sub_id")) if "sub_id" in c else ""
+            if row_f or row_l:
+                carry_first, carry_last, carry_raw, carry_sub_id = row_f, row_l, row_raw or f"{row_l}, {row_f}", row_sid
+
             if "txn_type" in c and _RETRO_WORDS.search(clean(g("txn_type"))):
                 continue                                              # retro / adjustment lines
 
             plan = clean(g("plan")) if "plan" in c else ""
+            plan_id_val = clean(s.iloc[plan_id_col]) if (plan_id_col is not None and plan_id_col < len(s)) else ""
             carrier = clean(g("carrier")) if "carrier" in c else ""
             plan_type = clean(g("plan_type")) if "plan_type" in c else ""
             from census_builder import _is_non_medical
-            if (plan or carrier or plan_type) and _is_non_medical(f"{carrier} {plan}", plan_type):
+            if (plan or plan_id_val or carrier or plan_type) and _is_non_medical(f"{carrier} {plan} {plan_id_val}", plan_type):
                 continue
 
-            prem = to_money(g("premium")) if "premium" in c else (to_money(g("ee_cost")) or 0.0)
+            if "premium" in c:
+                prem = to_money(g("premium"))
+            elif contrib_cols:
+                prem = extract_contribution_deduction_premium(s.tolist(), hdr.labels, freq_mult)
+            else:
+                prem = to_money(g("ee_cost")) or 0.0
             row_anc_parts: list[tuple[str, float]] = []
             for a_idx, a_lbl in anc_cols:
                 if a_idx < len(s):
@@ -415,13 +455,9 @@ def _records_from_tables(doc: RawDoc, meta_out: dict[str, Any] | None = None) ->
                         ))
                 continue
 
-            first, last = clean(g("first_name")), clean(g("last_name"))
-            raw = ""
-            if first or last:
-                raw = f"{last}, {first}".strip(", ") if "full_name" not in c else clean(g("full_name"))
-            if "full_name" in c and clean(g("full_name")) and not (first and last):
-                raw = clean(g("full_name"))
-                first, last = split_full_name(raw)
+            first, last, raw = row_f, row_l, row_raw
+            if not (first or last) and (carry_first or carry_last):
+                first, last, raw = carry_first, carry_last, carry_raw
             if not (first or last):
                 continue
             if not raw:
@@ -463,7 +499,7 @@ def _records_from_tables(doc: RawDoc, meta_out: dict[str, Any] | None = None) ->
             rec = InvoiceRecord(
                 first=first, last=last, raw_name=raw,
                 tier=inferred_tier,
-                dob=parse_date(g("dob")), gender=std_gender(g("gender")), zip=z,
+                dob=parse_date(g("dob")), hire_date=parse_date(g("hire_date")), gender=std_gender(g("gender")), zip=z,
                 plan=plan, premium=prem,
                 status=clean(g("status")), sub_id=clean(g("sub_id")), source=doc.name,
                 has_dep_detail="relationship" in c or bool(dep_cnt),
@@ -1022,7 +1058,7 @@ def _records_from_carrier_statement(doc: RawDoc) -> tuple[list[InvoiceRecord], d
     return out, meta
 
 
-def parse_invoice(doc: RawDoc) -> InvoiceDoc:
+def parse_invoice(doc: RawDoc, all_docs: list[RawDoc] | None = None) -> InvoiceDoc:
     start, end = detect_period(doc)
     # A payroll / wage document is not a benefit invoice: extract no employee records so it can never
     # contribute premiums, comparison rows, or invoice-only employees (dynamic content detection).
@@ -1037,8 +1073,8 @@ def parse_invoice(doc: RawDoc) -> InvoiceDoc:
     carrier_meta: dict[str, Any] = {}
 
     # 0. High-Fidelity Tabular Parsing for structured spreadsheet/CSV invoices & enrollment reports
-    if doc.ext in (".xlsx", ".xlsm", ".xls", ".csv") and doc.tables:
-        recs = _records_from_tables(doc, meta_out=carrier_meta)
+    if doc.ext in (".xlsx", ".xlsm", ".xls", ".ods", ".csv") and doc.tables:
+        recs = _records_from_tables(doc, meta_out=carrier_meta, all_docs=all_docs)
         # Extract printed Total Amount Due / Amount Due on Subgroup & Group Number from spreadsheet headers/footers
         for t in doc.tables:
             df = getattr(t, "df", None)

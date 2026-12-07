@@ -960,6 +960,23 @@ def build_missing_information_email_parts(
             "Monthly claims reports and high-claimant information are required for self/level-funded group with over 50 enrolled employees."
         ]))
 
+    # 7. Section 28 & 29 Deterministic Email Normalization & False-Positive Prevention Gate
+    from rules.s28_s29_missing_email import (
+        filter_and_normalize_email_sections,
+        is_virgin_group_submission,
+    )
+    _is_virgin = is_virgin_group_submission(
+        prospect=prospect,
+        have_invoice=have_invoice,
+        docs=all_docs,
+        findings=findings,
+    )
+    sections = filter_and_normalize_email_sections(
+        sections,
+        is_florida=bool(getattr(routing, "is_florida", False)),
+        is_virgin=_is_virgin,
+    )
+
     return subject, sections
 
 

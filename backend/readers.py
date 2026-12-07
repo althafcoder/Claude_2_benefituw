@@ -1,12 +1,13 @@
 """Read every supported upload into a common RawDoc structure.
 
-Supported: .xlsx .xlsm .xls .csv .pdf (digital + scanned via OCR) .docx
+Supported: .xlsx .xlsm .xls .ods .csv .pdf (digital + scanned via OCR) .docx
 """
 from __future__ import annotations
 
 import importlib.util
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -17,7 +18,7 @@ import pandas as pd
 
 log = logging.getLogger("census.readers")
 
-SUPPORTED = {".xlsx", ".xlsm", ".xls", ".csv", ".pdf", ".docx", ".txt", ".zip"}
+SUPPORTED = {".xlsx", ".xlsm", ".xls", ".ods", ".csv", ".pdf", ".docx", ".txt", ".zip"}
 
 
 @dataclass
@@ -116,6 +117,62 @@ def _sanitize_excel_xml(src_path: Path) -> Path | None:
         return None
 
 
+def _read_ods_xml(path: Path) -> dict[str, pd.DataFrame]:
+    """Pure-Python fallback reader for OpenDocument Spreadsheet (.ods) files via content.xml."""
+    import xml.etree.ElementTree as ET
+    import zipfile
+
+    ns_table = "{urn:oasis:names:tc:opendocument:xmlns:table:1.0}"
+    ns_office = "{urn:oasis:names:tc:opendocument:xmlns:office:1.0}"
+    ns_text = "{urn:oasis:names:tc:opendocument:xmlns:text:1.0}"
+
+    with zipfile.ZipFile(path, "r") as zf:
+        xml_bytes = zf.read("content.xml")
+    root = ET.fromstring(xml_bytes)
+
+    sheets: dict[str, pd.DataFrame] = {}
+    for tbl in root.iter(f"{ns_table}table"):
+        sheet_name = tbl.attrib.get(f"{ns_table}name") or f"Sheet{len(sheets) + 1}"
+        rows_out: list[list[object]] = []
+        for row_el in tbl.findall(f"{ns_table}table-row"):
+            row_rep = int(row_el.attrib.get(f"{ns_table}number-rows-repeated", "1"))
+            row_vals: list[object] = []
+            for cell in row_el:
+                if cell.tag not in (f"{ns_table}table-cell", f"{ns_table}covered-table-cell"):
+                    continue
+                col_rep = int(cell.attrib.get(f"{ns_table}number-columns-repeated", "1"))
+                # Cap trailing empty repeated columns (Calc exports up to 1024/16384 empty cols)
+                vtype = cell.attrib.get(f"{ns_office}value-type", "")
+                p_texts = ["".join(p.itertext()) for p in cell.findall(f"{ns_text}p")]
+                text_val = "\n".join(p_texts).strip()
+                val: object = None
+                if text_val:
+                    val = text_val
+                elif vtype == "date":
+                    val = cell.attrib.get(f"{ns_office}date-value")
+                elif vtype in ("float", "currency", "percentage"):
+                    val = cell.attrib.get(f"{ns_office}value")
+                elif vtype == "boolean":
+                    val = cell.attrib.get(f"{ns_office}boolean-value")
+                if val is None and col_rep > 50:
+                    continue
+                row_vals.extend([val] * min(col_rep, 256))
+            # Trim trailing Nones
+            while row_vals and row_vals[-1] is None:
+                row_vals.pop()
+            if not row_vals:
+                if row_rep > 20:
+                    continue
+                continue
+            for _ in range(min(row_rep, 500)):
+                rows_out.append(list(row_vals))
+        if rows_out:
+            max_cols = max(len(r) for r in rows_out)
+            padded = [r + [None] * (max_cols - len(r)) for r in rows_out]
+            sheets[sheet_name] = pd.DataFrame(padded, dtype=object)
+    return sheets
+
+
 def _xls_to_xlsx(path: Path) -> Path:
     """Convert legacy .xls with LibreOffice when xlrd is not installed."""
     soffice = shutil.which("soffice") or shutil.which("libreoffice")
@@ -202,7 +259,23 @@ def _read_excel(path: Path) -> RawDoc:
     except Exception:
         pass
 
-    # 2. Standard pd.read_excel (openpyxl with patched CellRange)
+    # 2. Fallback for OpenDocument Spreadsheet (.ods): pure-Python XML parser (zero extra deps),
+    # then LibreOffice conversion if needed.
+    if sheets is None and doc.ext == ".ods":
+        try:
+            sheets = _read_ods_xml(target)
+        except Exception as xml_exc:
+            log.debug("Direct ODS XML fallback failed for %s: %s", path.name, xml_exc)
+        if not sheets:
+            try:
+                converted = _xls_to_xlsx(target)
+                try:
+                    sheets = pd.read_excel(converted, sheet_name=None, header=None, dtype=object)
+                finally:
+                    converted.unlink(missing_ok=True)
+            except Exception as exc:
+                raise ValueError(f"Failed to read OpenDocument Spreadsheet (.ods) '{path.name}': {exc}") from exc
+
     if sheets is None:
         try:
             sheets = pd.read_excel(target, sheet_name=None, header=None, dtype=object)
@@ -667,11 +740,27 @@ def _read_pdf(path: Path) -> RawDoc:
     total_len = len(doc.text.strip())
     if total_len < 40 * max(1, len(texts)) * 0.25 and not form_lines:
         doc.scanned = True
-        log.info("%s identified as SCANNED -> using PaddleOCR", path.name)
-        ocr_text = _ocr_pdf(path)
-        doc.text = (ocr_text + ("\n\n" + "\n".join(form_lines) if form_lines else "")).strip()
-        doc.extraction_method = ("PaddleOCR (Scanned PDF OCR)" if ocr_text.strip()
-                                 else "OCR unavailable (no text extracted)")
+        _skip_ocr_non_med = re.search(
+            r"(?:wc[\s_\-]*policy|workers[\s'’_\-]*comp(?:ensation)?|loss[\s_\-]*run|"
+            r"carve[\s_\-]*out|certificate[\s_\-]*of[\s_\-]*insurance|"
+            r"general[\s_\-]*liability|auto[\s_\-]*policy|umbrella[\s_\-]*policy|"
+            r"endorsement[\s_\-]*adding)",
+            path.name,
+            re.I,
+        ) and not re.search(
+            r"(?:census|ghq|rfp|invoice|bill|sbc|renewal|benefit|medical|health|enroll)",
+            path.name,
+            re.I,
+        )
+        if _skip_ocr_non_med:
+            log.info("%s identified as SCANNED non-medical WC/casualty PDF -> skipping slow OCR", path.name)
+            doc.extraction_method = "Skipped OCR (Non-Medical WC/Casualty Scanned PDF)"
+        else:
+            log.info("%s identified as SCANNED -> using PaddleOCR", path.name)
+            ocr_text = _ocr_pdf(path)
+            doc.text = (ocr_text + ("\n\n" + "\n".join(form_lines) if form_lines else "")).strip()
+            doc.extraction_method = ("PaddleOCR (Scanned PDF OCR)" if ocr_text.strip()
+                                     else "OCR unavailable (no text extracted)")
     else:
         doc.scanned = False
         method_parts = ["Digital PDF (pdfplumber Direct Extraction)"]
@@ -700,7 +789,7 @@ def _read_docx(path: Path) -> RawDoc:
 
 def read_file(path: Path) -> RawDoc:
     ext = path.suffix.lower()
-    if ext in {".xlsx", ".xlsm", ".xls"}:
+    if ext in {".xlsx", ".xlsm", ".xls", ".ods"}:
         return _read_excel(path)
     if ext == ".csv":
         return _read_csv(path)

@@ -8,12 +8,13 @@
     "suggested_test": "tests/test_generalized_regression.py",
     "observed_case_ids": [
       "case_20261118_182016",
-      "case_20261120_151037"
+      "case_20261120_151037",
+      "case_20261207_160456"
     ],
-    "occurrence_count": 6,
+    "occurrence_count": 9,
     "status": "ready_for_core_rule_fix",
     "first_seen_at": "2026-11-18T18:24:34.038279",
-    "last_seen_at": "2026-11-20T15:17:20.135395"
+    "last_seen_at": "2026-12-07T16:10:58.570052"
   },
   {
     "proposal_id": "shared_rule_parse_meritain_statement",
@@ -59,12 +60,13 @@
       "case_20261120_131302",
       "case_20261120_151037",
       "case_20261123_113428",
-      "case_20261123_151051"
+      "case_20261123_151051",
+      "case_20261207_150607"
     ],
-    "occurrence_count": 12,
+    "occurrence_count": 15,
     "status": "ready_for_core_rule_fix",
     "first_seen_at": "2026-11-19T12:33:22.324805",
-    "last_seen_at": "2026-11-23T15:12:40.886150"
+    "last_seen_at": "2026-12-07T15:09:14.005073"
   },
   {
     "proposal_id": "shared_rule_repair_linkage_or_normalization",
@@ -80,12 +82,13 @@
       "case_20261123_112703",
       "case_20261123_151051",
       "case_20261123_165841",
-      "case_20261123_171056"
+      "case_20261123_171056",
+      "case_20261203_172256"
     ],
-    "occurrence_count": 30,
+    "occurrence_count": 33,
     "status": "ready_for_core_rule_fix",
     "first_seen_at": "2026-11-19T12:33:22.324805",
-    "last_seen_at": "2026-11-23T17:11:45.556387"
+    "last_seen_at": "2026-12-03T17:24:20.202559"
   },
   {
     "proposal_id": "shared_rule_filter_template_example_rows",
@@ -104,5 +107,20 @@
     "status": "ready_for_core_rule_fix",
     "first_seen_at": "2026-11-23T11:26:38.216004",
     "last_seen_at": "2026-11-23T17:11:45.552139"
+  },
+  {
+    "proposal_id": "shared_rule_regenerate_workbook",
+    "action": "REGENERATE_WORKBOOK",
+    "target_module": "backend/comparator.py / backend/census_builder.py",
+    "target_function": "core_pipeline",
+    "generalized_fix": "Generalize root-cause handling for REGENERATE_WORKBOOK in shared pipeline code rather than relying on post-hoc patches.",
+    "suggested_test": "tests/test_generalized_regression.py",
+    "observed_case_ids": [
+      "case_20261207_150607"
+    ],
+    "occurrence_count": 3,
+    "status": "proposed",
+    "first_seen_at": "2026-12-07T15:09:13.995516",
+    "last_seen_at": "2026-12-07T15:09:14.010788"
   }
 ]

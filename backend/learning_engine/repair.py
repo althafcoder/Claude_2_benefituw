@@ -507,7 +507,68 @@ class RepairEngine:
             census = working_state.get("census")
             if census:
                 from census_builder import recalculate_row_numbers, update_candidate_dispositions
+                from utils import norm_key as _nk_rep, std_coverage as _std_cov_rep
                 repaired = 0
+
+                # 0. Restore any employee misclassified as a dependent because Relationship held a coverage code
+                _cov_rel_codes = {
+                    "es", "ec", "fam", "ef", "wo", "wp", "ne", "rc",
+                    "employeeonly", "employeespouse", "employeeandspouse", "employeeplusspouse",
+                    "employeechild", "employeechildren", "employeeandchild", "employeeandchildren",
+                    "employeepluschild", "employeepluschildren", "employeefamily", "employeefam",
+                    "family", "waived", "waive", "waitingperiod", "noteligible", "refused",
+                }
+                restored_emps = []
+                for pool_attr in ("excluded_dependents", "unassigned_dependents"):
+                    pool_items = list(getattr(census, pool_attr, []) or [])
+                    for cand in pool_items:
+                        rel_str = str(getattr(cand, "rel_raw", "") or "")
+                        rel_head = re.split(r"\s*[\(\[\-–—:;]", rel_str.strip().lower(), maxsplit=1)[0].strip() if rel_str else ""
+                        is_emp_rel = (_nk_rep(rel_str) in _cov_rel_codes) or (rel_head in {"ee", "emp", "employee", "subscriber", "self", "primary"})
+                        if is_emp_rel:
+                            cov_code = _std_cov_rep(rel_str) or (cand.coverage or "")
+                            cand.role = "EE"
+                            cand.employee = None
+                            cand.subscriber_id = ""
+                            if not cand.coverage and cov_code:
+                                cand.coverage = cov_code
+                            cand.disposition = "RETAIN_MEDICAL_STATUS" if cand.coverage in ("WO", "WP", "NE", "RC") else "INCLUDE_ACTIVE_MEDICAL"
+                            cand.eligibility_status = "ENROLLED" if cand.disposition == "INCLUDE_ACTIVE_MEDICAL" else cand.coverage
+                            cand.note(f"Source Relationship column held '{rel_str[:60]}'; restored as Employee (EE) - please confirm.", red=False)
+                            if cand in getattr(census, pool_attr, []):
+                                getattr(census, pool_attr).remove(cand)
+                            if cand not in census.people:
+                                census.people.append(cand)
+                            restored_emps.append(cand)
+                            repaired += 1
+                # Also rescue any excluded/unassigned medical dependents belonging to a restored employee (same surname + ZIP)
+                if restored_emps:
+                    for resc_emp in restored_emps:
+                        e_last = (resc_emp.last or "").strip().lower()
+                        e_zip = (resc_emp.zip or "")[:5]
+                        emp_idx = census.people.index(resc_emp)
+                        insert_pos = emp_idx + 1
+                        for pool_attr in ("excluded_dependents", "unassigned_dependents"):
+                            pool = list(getattr(census, pool_attr, []) or [])
+                            for d_cand in pool:
+                                d_last = (d_cand.last or "").strip().lower()
+                                d_zip = (d_cand.zip or "")[:5]
+                                if e_last and d_last == e_last and e_zip and d_zip == e_zip:
+                                    d_cand.employee = resc_emp
+                                    d_cand.subscriber_id = getattr(resc_emp, "record_id", "") or str(id(resc_emp))
+                                    d_cand.disposition = "INCLUDE_ACTIVE_MEDICAL"
+                                    d_cand.eligibility_status = "DEPENDENT"
+                                    if not d_cand.coverage:
+                                        d_cand.coverage = resc_emp.coverage
+                                    d_cand.note("Dependent linkage inferred - please confirm", red=False)
+                                    if d_cand not in resc_emp.dependents:
+                                        resc_emp.dependents.append(d_cand)
+                                    getattr(census, pool_attr).remove(d_cand)
+                                    if d_cand not in census.people:
+                                        census.people.insert(insert_pos, d_cand)
+                                        insert_pos += 1
+                                    repaired += 1
+
                 invoice_only_keys = {
                     ((getattr(p, "first", "") or "").strip().lower(), (getattr(p, "last", "") or "").strip().lower())
                     for p in getattr(census, "people", [])
@@ -1417,7 +1478,14 @@ class RepairEngine:
         if not census:
             return
 
-        from utils import clean, is_valid_person_name, recover_ocr_name, split_full_name
+        from utils import (
+            clean,
+            is_effective_waive_reason,
+            is_valid_person_name,
+            recover_ocr_name,
+            split_full_name,
+            std_coverage,
+        )
         from census_builder import recalculate_row_numbers, update_candidate_dispositions
 
         for emp in getattr(census, "employees", []):
@@ -1453,14 +1521,21 @@ class RepairEngine:
             cov_raw_str = clean(getattr(emp, "cov_raw", "")).lower()
             plan_str = clean(getattr(emp, "plan", "")).lower()
             w_reason = getattr(emp, "waive_reason", "")
+            has_effective_waiver = is_effective_waive_reason(
+                w_reason,
+                coverage=emp.coverage or "",
+                cov_raw=getattr(emp, "cov_raw", ""),
+                plan=getattr(emp, "plan", ""),
+            )
+            cov_raw_is_active = std_coverage(getattr(emp, "cov_raw", "")) in ("EE", "ES", "EC", "FAM")
             is_waived = bool(
-                w_reason or
+                has_effective_waiver or
                 (emp.coverage and emp.coverage.upper() == "WO") or
                 cov_raw_str in ("w", "wo", "waive", "waived", "waiver", "opt out", "opted out") or
                 any(k in cov_raw_str for k in ("waived", "wo", "waiver", "opt out", "opted out")) or
                 plan_str in ("w", "waive", "waived", "waiver") or
                 any(k in plan_str for k in ("waived", "waiver", "opt out", "opted out")) or
-                "waived" in notes_str or "opt out" in notes_str
+                (not cov_raw_is_active and (bool(re.search(r"(?<!not\s)\bwaived\b", notes_str)) or "opt out" in notes_str))
             )
             is_wp = bool(
                 (emp.coverage and emp.coverage.upper() == "WP") or
@@ -1549,7 +1624,12 @@ class RepairEngine:
         for dep in getattr(census, "dependents", []):
             d_cov = clean(getattr(dep, "cov_raw", "")).lower()
             d_waived = bool(
-                getattr(dep, "waive_reason", "") or
+                is_effective_waive_reason(
+                    getattr(dep, "waive_reason", ""),
+                    coverage=getattr(dep, "coverage", ""),
+                    cov_raw=getattr(dep, "cov_raw", ""),
+                    plan=getattr(dep, "plan", ""),
+                ) or
                 (getattr(dep, "coverage", "") and dep.coverage.upper() in ("WO", "RC", "NE", "WP")) or
                 any(k in d_cov for k in ("waived", "wo", "waiver", "opt out", "opted out")) or
                 (getattr(dep, "employee", None) and getattr(dep.employee, "coverage", "") in ("WO", "RC", "NE", "WP"))

@@ -1,36 +1,155 @@
-"""Fill the approved RAPT template (columns A-L untouched in structure) and add the Summary sheet."""
+"""Dynamic workbook writer for approved RAPT, Marsh, and SBU templates.
+
+Follows the Controlling Unified Medical Submission Instructions:
+- Section 8.3 / 8.5 / 8.6 / 8.7: Preserve approved template worksheets, headers,
+  hint rows, merges, dropdowns, reference blocks, and instruction rows.
+- Section 8.3 / 30.15: Zero bold formatting in any populated data cell across
+  RAPT (A:Z Row 21+), Marsh (A:U Row 14+), SBU (A:M Row 5+), and Summary Sheet
+  value/table data rows; required discrepancy highlighting uses font color only.
+- Section 16.2A / 16.5: Preserve exact census vs. invoice plan-name separation;
+  never append invoice-only people as confirmed census rows (report them in the
+  Summary Sheet Discrepancy Summary and Missing Information Email).
+- Section 23: Populate the template's existing 'Summary Sheet' in-place using
+  the standardized 6-section structure without creating legacy/extra sheets.
+- Section 24: Reconcile finalized Marsh population into SBU with 'M'/'F'
+  Biological Sex and employee-only 'Y'/'N' Waived rules (WO -> Y; WP/NE/RC -> N;
+  dependents blank).
+"""
 from __future__ import annotations
 
+from collections import defaultdict
 from copy import copy
+from datetime import datetime
+import math
 from pathlib import Path
 import re
+from typing import Any, Optional
 
 import openpyxl
+from openpyxl.cell.cell import MergedCell
 from openpyxl.cell.rich_text import CellRichText, TextBlock
 from openpyxl.cell.text import InlineFont
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 import census_config as C
-from comparator import tier_from_deps
 from models import Census, Findings, Prospect, RowResult
-from utils import is_valid_person_name, std_zip
+from rules.s09_s21_status_precedence import (
+    is_non_enrollment_plan_text,
+    is_sbu_waived,
+    resolve_dependent_display_coverage,
+)
+from utils import is_valid_person_name, norm_key, std_zip
 
 THIN = Side(style="thin", color="FFBFBFBF")
+THIN_DARK = Side(style="thin", color="FF000000")
 BOX = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
 HDR_FILL = PatternFill("solid", fgColor=C.BLUE_HEADER)
-SEC_FILL = PatternFill("solid", fgColor="FFD9E1F2")
+SEC_FILL = PatternFill("solid", fgColor=C.SUMMARY_SECTION_FILL)
+TBL_TITLE_FILL = PatternFill("solid", fgColor=C.SUMMARY_TABLE_TITLE_FILL)
+COL_HDR_FILL = PatternFill("solid", fgColor=C.SUMMARY_COL_HEADER_FILL)
 GREEN_FILL = PatternFill("solid", fgColor=C.GREEN_HEADER_FILL)
 
+_INVALID_PLAN_TOKENS = {"", "NA", "N/A", "NONE", "WAIVED", "NOT ELIGIBLE", "COST"}
+_NON_ENROLLED_CODES = {"WO", "WP", "NE", "RC"}
 
-# ================================================================ census ====
-def _copy_style(src, dst):
-    dst.font, dst.border, dst.fill = copy(src.font), copy(src.border), copy(src.fill)
-    dst.alignment, dst.number_format, dst.protection = copy(src.alignment), src.number_format, copy(src.protection)
+
+# =========================================================== style helpers ===
+def _copy_style(src, dst, *, force_regular: bool = False) -> None:
+    """Copy cell styles from `src` to `dst`, optionally clearing any inherited bold."""
+    dst.border = copy(src.border)
+    dst.fill = copy(src.fill)
+    dst.alignment = copy(src.alignment)
+    dst.number_format = src.number_format
+    dst.protection = copy(src.protection)
+    f = copy(src.font)
+    if force_regular and f.bold:
+        f = Font(
+            name=f.name,
+            sz=f.sz,
+            bold=False,
+            italic=f.italic,
+            underline=f.underline,
+            strike=f.strike,
+            color=f.color,
+        )
+    dst.font = f
+
+
+def _regular_font(base: Font, color: str | None = None) -> Font:
+    """Return a strictly regular-weight (non-bold) Font based on `base`."""
+    return Font(
+        name=base.name or "Calibri",
+        sz=base.sz or 11,
+        bold=False,
+        color=color if color is not None else "FF000000",
+    )
+
+
+def _clear_bold_on_cell(cell) -> None:
+    """Ensure a populated data cell has regular weight (bold=False) while preserving font color."""
+    if isinstance(cell, MergedCell):
+        return
+    if isinstance(cell.value, CellRichText):
+        new_blocks = []
+        changed = False
+        for item in cell.value:
+            if isinstance(item, TextBlock) and item.font and item.font.b:
+                nf = copy(item.font)
+                nf.b = False
+                new_blocks.append(TextBlock(nf, item.text))
+                changed = True
+            else:
+                new_blocks.append(item)
+        if changed:
+            cell.value = CellRichText(*new_blocks)
+    f = cell.font
+    if f and f.bold:
+        cell.font = Font(
+            name=f.name or "Calibri",
+            sz=f.sz or 11,
+            bold=False,
+            italic=f.italic,
+            underline=f.underline,
+            strike=f.strike,
+            color=f.color,
+        )
+
+
+def _ensure_thin_border(cell, side: Side = THIN) -> None:
+    """Ensure all four sides of a non-merged cell carry at least a thin border."""
+    b = cell.border
+    left = b.left if (b and b.left and b.left.style) else side
+    right = b.right if (b and b.right and b.right.style) else side
+    top = b.top if (b and b.top and b.top.style) else side
+    bottom = b.bottom if (b and b.bottom and b.bottom.style) else side
+    cell.border = Border(left=left, right=right, top=top, bottom=bottom)
+
+
+def _apply_range_borders(ws, min_row: int, max_row: int, min_col: int, max_col: int, side: Side = THIN) -> None:
+    """Apply thin all-cell borders across `[min_row..max_row, min_col..max_col]`."""
+    for r in range(min_row, max_row + 1):
+        for c in range(min_col, max_col + 1):
+            cell = ws.cell(r, c)
+            _ensure_thin_border(cell, side=side)
+
+
+def _apply_merged_box_border(ws, min_row: int, max_row: int, min_col: int, max_col: int, side: Side = THIN) -> None:
+    """Apply clean outer borders around a merged block so Excel displays a complete box."""
+    for r in range(min_row, max_row + 1):
+        for c in range(min_col, max_col + 1):
+            cell = ws.cell(r, c)
+            b = cell.border
+            cell.border = Border(
+                left=side if c == min_col else (b.left if b else None),
+                right=side if c == max_col else (b.right if b else None),
+                top=side if r == min_row else (b.top if b else None),
+                bottom=side if r == max_row else (b.bottom if b else None),
+            )
 
 
 def _rich_notes(notes: list, base: Font):
-    """One cell, several notes - red ones in red font, orange ones in orange font."""
+    """One cell, several notes - red/orange font colors only (NEVER bold)."""
     if not notes:
         return None
     norm = []
@@ -45,7 +164,7 @@ def _rich_notes(notes: list, base: Font):
             color = C.ORANGE
         else:
             color = "FF000000"
-        norm.append((t, color))
+        norm.append((str(t), color))
 
     colors = {col for _, col in norm}
     if len(colors) == 1:
@@ -55,23 +174,22 @@ def _rich_notes(notes: list, base: Font):
     parts = []
     for k, (t, col) in enumerate(norm):
         txt = t + ("; " if k < len(norm) - 1 else "")
-        parts.append(TextBlock(InlineFont(rFont=base.name, sz=base.sz, b=(col != "FF000000"), color=col), txt))
+        parts.append(TextBlock(InlineFont(rFont=base.name or "Calibri", sz=base.sz or 11, b=False, color=col), txt))
     return CellRichText(*parts), None
 
 
-def _set_notes(cell, notes, base):
+def _set_notes(cell, notes, base: Font) -> None:
     out = _rich_notes(notes, base)
     if out is None:
         return
     val, single_color = out
     cell.value = val
-    if single_color and single_color != "FF000000":
-        cell.font = Font(name=base.name, sz=base.sz, bold=True, color=single_color)
+    if single_color:
+        cell.font = _regular_font(base, color=single_color)
 
 
 def _next_writable_cell_right(ws, row: int, col: int) -> str:
     """Return the coordinate of the first non-MergedCell to the right of (row, col) on the same row."""
-    from openpyxl.cell.cell import MergedCell
     nc = col + 1
     while nc <= 26 and isinstance(ws.cell(row, nc), MergedCell):
         nc += 1
@@ -80,7 +198,6 @@ def _next_writable_cell_right(ws, row: int, col: int) -> str:
 
 def _write_ws_coord_safe(ws, coord: str, val):
     """Write value to worksheet coordinate, resolving top-left cell if coordinate is inside a merged range."""
-    from openpyxl.cell.cell import MergedCell
     target = ws[coord]
     if isinstance(target, MergedCell):
         for rng in ws.merged_cells.ranges:
@@ -91,27 +208,259 @@ def _write_ws_coord_safe(ws, coord: str, val):
     return target
 
 
+def _write_cell_safe(ws, row: int, col: int, val):
+    """Write value to `(row, col)` safely without raising on MergedCell."""
+    cell = ws.cell(row, col)
+    if isinstance(cell, MergedCell):
+        for rng in ws.merged_cells.ranges:
+            if rng.min_row <= row <= rng.max_row and rng.min_col <= col <= rng.max_col:
+                cell = ws.cell(rng.min_row, rng.min_col)
+                break
+    cell.value = val
+    return cell
+
+
+def _normalize_match_pct(match_pct: Optional[float]) -> Optional[float]:
+    if match_pct is None:
+        return None
+    if match_pct >= 100:
+        return 1.0
+    if match_pct == 0:
+        return 0.0
+    return round(match_pct / 100.0, 4) if match_pct > 1 else round(match_pct, 4)
+
+
+def _format_cell_display_len(val: Any, num_fmt: str = "") -> int:
+    """Estimate visible display width (single-line or longest line) for auto-fit."""
+    if val is None:
+        return 0
+    if isinstance(val, CellRichText):
+        txt = "".join(str(b.text if isinstance(b, TextBlock) else b) for b in val)
+    elif hasattr(val, "strftime"):
+        txt = "MM/DD/YYYY"
+    elif isinstance(val, (int, float)):
+        if "%" in (num_fmt or ""):
+            txt = f"{val * 100:.1f}%"
+        elif "$" in (num_fmt or "") or "#,##0" in (num_fmt or ""):
+            txt = f"${val:,.2f}"
+        else:
+            txt = str(val)
+    else:
+        txt = str(val)
+    lines = txt.splitlines() or [""]
+    return max(len(ln) for ln in lines)
+
+
+def _autofit_table_columns(
+    ws,
+    min_col: int,
+    max_col: int,
+    header_row: int,
+    first_data_row: int,
+    last_data_row: int,
+    *,
+    min_width: float = 8.0,
+    max_width: float = 50.0,
+    wrap_cols: set[int] | None = None,
+    preserve_header_widths: bool = False,
+) -> None:
+    """Auto-fit column widths within `[min_width, max_width]` and fit wrapped row heights."""
+    wrap_cols = wrap_cols or set()
+    col_widths: dict[int, float] = {}
+    for col in range(min_col, max_col + 1):
+        letter = get_column_letter(col)
+        existing = float(ws.column_dimensions[letter].width or 0.0)
+        best = 0
+        # Consider header first line (preserve readable width for multi-line template headers)
+        hdr_val = ws.cell(header_row, col).value
+        if hdr_val is not None:
+            if preserve_header_widths and existing > 0:
+                best = max(best, int(min(existing, max_width)))
+            else:
+                first_hdr_line = str(hdr_val).splitlines()[0] if str(hdr_val).strip() else ""
+                best = max(best, len(first_hdr_line) + 3)
+        for r in range(first_data_row, last_data_row + 1):
+            c = ws.cell(r, col)
+            if c.value is not None:
+                best = max(best, _format_cell_display_len(c.value, str(c.number_format or "")) + 3)
+        width = max(min_width, min(max_width, float(best)))
+        ws.column_dimensions[letter].width = round(width, 1)
+        col_widths[col] = width
+
+    # Fit row heights for rows with wrapped text so lines are never clipped
+    for r in range(first_data_row, last_data_row + 1):
+        max_lines = 1
+        for col in wrap_cols:
+            c = ws.cell(r, col)
+            if c.value is None:
+                continue
+            txt = (
+                "".join(str(b.text if isinstance(b, TextBlock) else b) for b in c.value)
+                if isinstance(c.value, CellRichText)
+                else str(c.value)
+            )
+            if not txt.strip():
+                continue
+            w = max(12.0, col_widths.get(col, 30.0) - 2.0)
+            lines = sum(max(1, math.ceil(len(part) / w)) for part in txt.splitlines())
+            max_lines = max(max_lines, lines)
+        if max_lines > 1:
+            ws.row_dimensions[r].height = max(float(ws.row_dimensions[r].height or 16.0), min(180.0, max_lines * 15.0 + 4.0))
+
+
+def _canonical_included_people(census: Census) -> list:
+    """Return canonical included census records (employees + medical dependents) excluding
+    duplicates, excluded workers (PT/terminated), and invoice-only discrepancies (Section 16.5)."""
+    included = [
+        p for p in census.people
+        if not getattr(p, "is_duplicate", False)
+        and not getattr(p, "invoice_only", False)
+        and not str(getattr(p, "disposition", "") or "").startswith("EXCLUDE_")
+    ]
+    # Re-sequence sequential Data Row numbers strictly over included records
+    seq = 1
+    for p in included:
+        p.row_no = seq
+        seq += 1
+    for p in included:
+        if p.role != "EE":
+            p.sub_row = p.employee.row_no if (p.employee and p.employee.row_no) else None
+        else:
+            p.sub_row = None
+    return included
+
+
+def _person_extra_field(p, *keys: str) -> Any:
+    """Read optional supplementary field (email/phone/tobacco/etc.) from Person or Person.raw_data."""
+    for k in keys:
+        v = getattr(p, k, None)
+        if v not in (None, ""):
+            return v
+    rd = getattr(p, "raw_data", None) or {}
+    if isinstance(rd, dict):
+        for k in keys:
+            for rk, rv in rd.items():
+                if norm_key(str(rk)) == norm_key(k) and rv not in (None, ""):
+                    return rv
+    return None
+
+
+def _clean_plan_text(plan: Optional[str]) -> Optional[str]:
+    if not plan:
+        return None
+    p = re.sub(r"\s+copy\b", "", str(plan), flags=re.I).strip()
+    if p.upper() in _INVALID_PLAN_TOKENS:
+        return None
+    return p
+
+
+def _normalize_rapt_tier(tier: Optional[str]) -> Optional[str]:
+    if not tier:
+        return None
+    t = str(tier).strip().upper()
+    if t in ("EF", "FAMILY"):
+        return "FAM"
+    return t
+
+
+def _normalize_marsh_coverage(cov: Optional[str]) -> Optional[str]:
+    if not cov:
+        return None
+    c = str(cov).strip().upper()
+    if c in ("FAM", "FAMILY"):
+        return "EF"
+    if c == "OC":
+        return "WO"
+    if c == "DP":
+        return "ES"
+    return c if c in set(C.MARSH_APPROVED_COVERAGE) else c
+
+
+def _format_summary_address(prospect: Prospect) -> str:
+    """Format Prospect Address as 'Street, City, ST 12345' with standardized 5-digit ZIP."""
+    street = (prospect.address or "").strip().rstrip(",")
+    csz = (prospect.city_state_zip or "").strip()
+    if csz:
+        m = re.search(r"\b(\d{5})(?:-\d{4})?\b", csz)
+        if m:
+            csz = re.sub(r"\b(\d{5})-\d{4}\b", r"\1", csz)
+    if street and csz:
+        if csz.lower() in street.lower():
+            return street
+        return f"{street}, {csz}"
+    return street or csz
+
+
+def _ensure_comparison_headers(ws, hdr_row: int, expected_headers: list[str], comp_cols: dict[str, int], default_start_col: int) -> None:
+    """Verify pre-built comparison headers exist intact; repair ONLY if missing or altered,
+    never writing into a MergedCell or overwriting valid template headers."""
+    donor_col = max(1, default_start_col - 1)
+    hdr_src = ws.cell(hdr_row, donor_col)
+    for idx, title in enumerate(expected_headers):
+        canon = C._COMP_HEADER_CANONICAL.get(C._norm_hdr(title))
+        col = comp_cols.get(canon, default_start_col + idx) if canon else (default_start_col + idx)
+        cell = ws.cell(hdr_row, col)
+        if isinstance(cell, MergedCell):
+            continue
+        existing_norm = C._norm_hdr(cell.value)
+        if existing_norm == C._norm_hdr(title):
+            # Template header already intact; preserve exact template formatting and ensure green fill
+            if not (cell.fill and cell.fill.fill_type == "solid"):
+                cell.fill = GREEN_FILL
+            continue
+        # Missing or altered header -> repair safely
+        cell.value = title
+        _copy_style(hdr_src, cell)
+        cell.fill = GREEN_FILL
+        cell.font = Font(
+            name=hdr_src.font.name or "Calibri",
+            sz=hdr_src.font.sz or 11,
+            bold=True,
+            color="FF000000",
+        )
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+
+# ============================================================ RAPT sheet ====
 def _inspect_rapt_layout(ws) -> tuple[dict[str, str], int, int, int, dict[str, int]]:
     """Dynamically inspect the live RAPT worksheet to resolve prospect cells, header row, and columns.
 
-    Also normalizes legacy 'REI Sales Person' label text to 'DHR Sales Person' so outputs match DHR format.
+    Scans rows 1..35 so updated Row 20/21 layouts (and any future row shifts) are detected
+    dynamically without colliding with merged ranges. Also normalizes legacy 'REI Sales Person'
+    label text to 'DHR Sales Person' only when present.
     """
-    from utils import norm_key
     cells = dict(C.PROSPECT_CELLS)
-    hdr_row = C.HEADER_ROW
-    first_data_row = C.FIRST_DATA_ROW
-    comp_start_col = C.COMPARISON_START_COL
-    tc = dict(C.TEMPLATE_COLS)
+    layout = C.resolve_template_layout(ws.parent, "RAPT") if getattr(ws, "parent", None) is not None else None
 
-    # 1. Scan prospect metadata header block (rows 1..13)
-    for r in range(1, 14):
+    if layout:
+        hdr_row = layout["header_row"]
+        first_data_row = layout["first_data_row"]
+        comp_start_col = layout["comp_start_col"]
+        tc = dict(layout["census_cols"])
+    else:
+        hdr_row = C.HEADER_ROW
+        first_data_row = C.FIRST_DATA_ROW
+        comp_start_col = C.COMPARISON_START_COL
+        tc = dict(C.TEMPLATE_COLS)
+        for r in range(1, min(ws.max_row + 1, 35)):
+            row_n = [C._norm_hdr(ws.cell(r, c).value) for c in range(1, min(ws.max_column + 1, 20))]
+            if "firstname" in row_n and "lastname" in row_n:
+                hdr_row = r
+                first_data_row = r + 1
+                break
+
+    # Scan prospect metadata header block dynamically (rows 1 .. hdr_row - 1)
+    for r in range(1, hdr_row):
         for c in range(1, 13):
-            val = ws.cell(r, c).value
+            cell = ws.cell(r, c)
+            if isinstance(cell, MergedCell):
+                continue
+            val = cell.value
             if not val or not isinstance(val, str):
                 continue
             if "REI Sales Person" in val:
-                ws.cell(r, c).value = val.replace("REI Sales Person", "DHR Sales Person")
-                val = ws.cell(r, c).value
+                cell.value = val.replace("REI Sales Person", "DHR Sales Person")
+                val = cell.value
             k = norm_key(val.rstrip(":"))
             val_coord = _next_writable_cell_right(ws, r, c)
             if "proposedeffectivedate" in k or k == "effectivedate":
@@ -124,193 +473,241 @@ def _inspect_rapt_layout(ws) -> tuple[dict[str, str], int, int, int, dict[str, i
                 cells["address"] = val_coord
             elif "city" in k and "zip" in k:
                 cells["city_state_zip"] = val_coord
-            elif "refer" in k:
+            elif k == "contact":
+                cells["contact_name"] = val_coord
+            elif k == "title":
+                cells["contact_title"] = val_coord
+            elif k == "phone":
+                cells["contact_phone"] = val_coord
+            elif k in ("email", "emailaddress"):
+                cells["contact_email"] = val_coord
+            elif "broker" in k or "refer" in k:
                 cells["referral"] = val_coord
             elif "salesperson" in k:
                 cells["sales_person"] = val_coord
-
-    # 2. Scan for table header row (rows 10..18)
-    for r in range(10, 19):
-        row_texts = [norm_key(str(ws.cell(r, c).value or "")) for c in range(1, 15)]
-        if any("firstname" in t for t in row_texts) and any("lastname" in t for t in row_texts):
-            hdr_row = r
-            first_data_row = r + 1
-            last_uw_col = 0
-            for c in range(1, 15):
-                raw_h = str(ws.cell(r, c).value or "")
-                hk = norm_key(raw_h.splitlines()[0] if raw_h else "")
-                if not hk:
-                    continue
-                if "invoice" in hk or "match" in hk or "comparison" in hk:
-                    break
-                last_uw_col = c
-                if "datarow" in hk or hk in ("row", "rowno"):
-                    tc["data_row"] = c
-                elif "firstname" in hk:
-                    tc["first"] = c
-                elif "lastname" in hk:
-                    tc["last"] = c
-                elif "gender" in hk or "sex" in hk:
-                    tc["gender"] = c
-                elif "birth" in hk or "dob" in hk:
-                    tc["dob"] = c
-                elif "zip" in hk:
-                    tc["zip"] = c
-                elif "relationship" in hk or "membertype" in hk:
-                    tc["relationship"] = c
-                elif "dependentof" in hk:
-                    tc["dep_of"] = c
-                elif hk.startswith("coverage") or "medicalcoverage" in hk:
-                    tc["coverage"] = c
-                elif "cobra" in hk:
-                    tc["cobra"] = c
-                elif "planname" in hk or "medicalplan" in hk:
-                    tc["plan"] = c
-                elif "premium" in hk:
-                    tc["premium"] = c
-            if last_uw_col >= 10:
-                comp_start_col = last_uw_col + 1
-            break
+            elif "eligibleforcobra" in k:
+                cells["cobra_eligible_yn"] = val_coord
+            elif "indicatenumberofemployees" in k:
+                cells["cobra_eligible_count"] = val_coord
 
     return cells, hdr_row, first_data_row, comp_start_col, tc
 
 
+def _find_rapt_instruction_row(ws, first_data_row: int) -> Optional[int]:
+    """Locate the RAPT template's 'Instructions:' row dynamically below `first_data_row`."""
+    for r in range(first_data_row, ws.max_row + 1):
+        val = str(ws.cell(r, 1).value or "").strip().lower()
+        if val.startswith("instructions:"):
+            return r
+    return None
+
+
 def write_census_sheet(ws, census: Census, prospect: Prospect, results: dict[int, RowResult], tracer=None) -> None:
-    # Preserve original template sheet name (e.g. 'Sheet1' for RAPT)
-    if ws.title != "Sheet1":
-        ws.title = "Census"
-    # ---- prospect block (resolved dynamically from live worksheet labels)
+    """Populate the approved RAPT 'Census Sheet' dynamically without mutating sheet name or merges."""
     cells, hdr_row, first_data_row, comp_start_col, tc = _inspect_rapt_layout(ws)
+    comp_cols = C.resolve_comparison_columns(ws, hdr_row, C.COMPARISON_HEADERS, comp_start_col)
+    last_col = max(max(tc.values()), max(comp_cols.values()) if comp_cols else comp_start_col)
+
+    # 1. Prospect metadata block (resolved dynamically from live worksheet labels)
     if prospect.effective_date:
         eff_cell = _write_ws_coord_safe(ws, cells["effective_date"], prospect.effective_date)
         eff_cell.number_format = "mm/dd/yyyy"
-    for key in ("sic", "company", "address", "city_state_zip", "referral", "sales_person"):
-        v = getattr(prospect, key)
-        if v:
-            _write_ws_coord_safe(ws, cells[key], v)
+    prospect_field_map = {
+        "sic": prospect.sic,
+        "company": prospect.company,
+        "address": prospect.address,
+        "city_state_zip": prospect.city_state_zip,
+        "contact_name": prospect.contact_name,
+        "contact_phone": prospect.contact_phone,
+        "contact_email": prospect.contact_email,
+        "referral": prospect.referral,
+        "sales_person": prospect.sales_person,
+    }
+    for key, val in prospect_field_map.items():
+        if val and key in cells:
+            _write_ws_coord_safe(ws, cells[key], val)
 
-    # ---- comparison headers (after last underwriting column); green fill on header row only
-    hdr_src = ws.cell(hdr_row, max(1, comp_start_col - 2))       # style donor (blue header)
-    for k, title in enumerate(C.COMPARISON_HEADERS):
-        col = comp_start_col + k
-        c = ws.cell(hdr_row, col, title)
-        _copy_style(hdr_src, c)
-        c.fill = GREEN_FILL
-        ws.column_dimensions[get_column_letter(col)].width = C.COMPARISON_WIDTHS[k]
-    ws.column_dimensions[get_column_letter(comp_start_col - 1)].width = max(
-        ws.column_dimensions[get_column_letter(comp_start_col - 1)].width or 0, 30
-    )
+    # 2. Verify pre-built comparison headers in R20:Z20 (never overwrite intact template headers or MergedCells)
+    _ensure_comparison_headers(ws, hdr_row, C.COMPARISON_HEADERS, comp_cols, comp_start_col)
 
-    body_src = {col: ws.cell(first_data_row, col) for col in range(1, comp_start_col)}
-    base_font = copy(body_src[2].font)
+    # 3. Canonical included population (excluding duplicates, PT/terminated, and invoice-only per Section 16.5)
+    included_people = _canonical_included_people(census)
 
-    from census_builder import recalculate_row_numbers
-    recalculate_row_numbers(census)
+    # 4. Capacity guard: insert rows above RAPT instruction row (Row 93) when >72 rows needed
+    instr_row = _find_rapt_instruction_row(ws, first_data_row)
+    if instr_row is not None:
+        capacity = instr_row - first_data_row
+        if len(included_people) > capacity:
+            extra = len(included_people) - capacity
+            ws.insert_rows(instr_row, amount=extra)
 
-    # ---- clear template body rows then write
+    body_src = {col: ws.cell(first_data_row, col) for col in range(1, last_col + 1)}
+    base_font = _regular_font(body_src[tc.get("first", 2)].font)
+
+    # 5. Populate data rows (regular weight only, exact A-Q census & R-Z comparison mapping)
     row = first_data_row
-    had_gap = False
-    for p in census.people:
-        if p.is_duplicate or getattr(p, "disposition", "").startswith("EXCLUDE_"):
-            continue
-        if p.invoice_only and not had_gap:
-            row += 1  # Leave an empty row before invoice-only employees
-            had_gap = True
+    last_data_row = first_data_row - 1
+    wrap_cols = {c_i for k, c_i in comp_cols.items() if k in ("notes", "inv_plan", "result")}
+    if "plan" in tc:
+        wrap_cols.add(tc["plan"])
+
+    for p in included_people:
         r = row
         row += 1
-        for col in range(1, comp_start_col):
+        last_data_row = r
+
+        for col in range(1, last_col + 1):
             cell = ws.cell(r, col)
-            if not cell.has_style or cell.border.left.style is None:
-                _copy_style(body_src[col], cell)
-        donor_col = max(1, comp_start_col - 1)
-        for col in range(comp_start_col, comp_start_col + len(C.COMPARISON_HEADERS)):
-            _copy_style(body_src[donor_col], ws.cell(r, col))
-            ws.cell(r, col).number_format = "General"
-            ws.cell(r, col).alignment = Alignment(wrap_text=True, vertical="center",
-                                                  horizontal="left" if col in (comp_start_col, comp_start_col + 6, comp_start_col + 7, comp_start_col + 8) else "center")
+            _copy_style(body_src[col], cell, force_regular=True)
+            cell.font = _regular_font(base_font)
+            cell.number_format = "General"
+            is_left = col in (
+                tc.get("first"), tc.get("last"), tc.get("plan"), tc.get("email"),
+                comp_cols.get("inv_name"), comp_cols.get("result"),
+                comp_cols.get("notes"), comp_cols.get("inv_plan"),
+            )
+            cell.alignment = Alignment(
+                wrap_text=(col in wrap_cols),
+                vertical="center",
+                horizontal="left" if is_left else "center",
+            )
 
-        if p.invoice_only:
-            ws.cell(r, tc["data_row"], None)
-            ws.cell(r, tc["first"], p.first if is_valid_person_name(p.first) else None)
-            ws.cell(r, tc["last"], p.last if is_valid_person_name(p.last) else (p.last or None))
-            ws.cell(r, tc["gender"], None)
-            ws.cell(r, tc["dob"], None)
-            ws.cell(r, tc["zip"], None)
-            ws.cell(r, tc["relationship"], None)
-            ws.cell(r, tc["dep_of"], None)
-            ws.cell(r, tc["coverage"], None)
-            ws.cell(r, tc["cobra"], None)
-            ws.cell(r, tc["plan"], p.plan or None)
-            ws.cell(r, tc["premium"], None)
-        else:
-            ws.cell(r, tc["data_row"], p.row_no or None)
-            ws.cell(r, tc["first"], p.first if is_valid_person_name(p.first) else None)
-            ws.cell(r, tc["last"], p.last if is_valid_person_name(p.last) else (p.last or None))
-            ws.cell(r, tc["gender"], p.gender or None)
-            if p.dob:
-                ws.cell(r, tc["dob"], p.dob).number_format = "mm/dd/yyyy"
-            if p.zip:
-                z = ws.cell(r, tc["zip"], p.zip)
-                z.number_format = "@"
-            ws.cell(r, tc["relationship"], "SP" if p.role == "DP" else p.role)
-            if p.role != "EE" and p.employee is not None:
-                ws.cell(r, tc["dep_of"], p.employee.row_no or None)
-            if p.role == "EE":
-                ws.cell(r, tc["coverage"], p.coverage or None)
-                ws.cell(r, tc["cobra"], p.cobra or None)
-                if p.coverage not in ("WO", "WP") and p.plan and p.plan.upper() not in ("NA", "N/A", "NOT ELIGIBLE", "WAIVED", "COST", "NONE"):
-                    ws.cell(r, tc["plan"], p.plan or None)
-                    if p.premium is not None:
-                        ws.cell(r, tc["premium"], p.premium).number_format = '#,##0.00'
+        # ---- Census columns A..Q ----
+        c_row = _write_cell_safe(ws, r, tc["data_row"], p.row_no or None)
+        c_row.number_format = "0"
+        _write_cell_safe(ws, r, tc["first"], p.first if is_valid_person_name(p.first) else None)
+        _write_cell_safe(ws, r, tc["last"], p.last if is_valid_person_name(p.last) else (p.last or None))
+        _write_cell_safe(ws, r, tc["gender"], p.gender or None)
+        if p.dob:
+            c_dob = _write_cell_safe(ws, r, tc["dob"], p.dob)
+            c_dob.number_format = "mm/dd/yyyy"
+        if p.zip:
+            z_val, z_ok = std_zip(p.zip)
+            if z_ok and z_val:
+                c_zip = _write_cell_safe(ws, r, tc["zip"], z_val[:5])
+                c_zip.number_format = "@"
+
+        rel_code = "EE" if p.role == "EE" else ("SP" if p.role in ("SP", "DP") else "CH")
+        _write_cell_safe(ws, r, tc["relationship"], rel_code)
+
+        if p.role != "EE":
+            sub_emp = p.employee
+            if sub_emp is not None and sub_emp.row_no:
+                c_dep = _write_cell_safe(ws, r, tc["dep_of"], sub_emp.row_no)
+                c_dep.number_format = "0"
             else:
-                # Dependent row: Demographics and sub row only; plan/coverage/cobra/premium remain blank
-                ws.cell(r, tc["coverage"], None)
-                ws.cell(r, tc["cobra"], None)
-                ws.cell(r, tc["plan"], None)
-                ws.cell(r, tc["premium"], None)
+                _write_cell_safe(ws, r, tc["dep_of"], None)
+            # Section 8.5 / 9: dependent row inherits subscriber's validated family tier
+            dep_cov = _normalize_rapt_tier(
+                resolve_dependent_display_coverage(p.coverage, sub_emp.coverage if sub_emp else "")
+            )
+            _write_cell_safe(ws, r, tc["coverage"], dep_cov or None)
+            dep_cobra = (p.cobra or (sub_emp.cobra if sub_emp else "") or "N").strip().upper()
+            _write_cell_safe(ws, r, tc["cobra"], "Y" if dep_cobra == "Y" else "N")
+            _write_cell_safe(ws, r, tc["plan"], None)
+            _write_cell_safe(ws, r, tc["premium"], None)
+            if "email" in tc:
+                _write_cell_safe(ws, r, tc["email"], None)
+        else:
+            _write_cell_safe(ws, r, tc["dep_of"], None)
+            ee_cov = _normalize_rapt_tier(p.coverage)
+            _write_cell_safe(ws, r, tc["coverage"], ee_cov or None)
+            ee_cobra = (p.cobra or "N").strip().upper()
+            _write_cell_safe(ws, r, tc["cobra"], "Y" if ee_cobra == "Y" else "N")
 
-        if p.role == "EE":
             rr = results.get(id(p))
+            _is_non_enr_or_blank = (not ee_cov) or (ee_cov in _NON_ENROLLED_CODES)
+            _raw_p_plan = _clean_plan_text(p.plan)
+            if _raw_p_plan and is_non_enrollment_plan_text(_raw_p_plan):
+                _raw_p_plan = None
+            census_plan = _raw_p_plan if not _is_non_enr_or_blank else (_raw_p_plan if ee_cov == "WP" else None)
+            census_prem = p.premium if (not _is_non_enr_or_blank and p.premium is not None) else None
+            used_mup = bool(rr and rr.used_most_used_plan)
+            if used_mup and not _is_non_enr_or_blank:
+                # Section 8.5: Most Used Plan goes to census-side K & L (regular weight red), never X & Y
+                mup_plan = _clean_plan_text(rr.plan) or census_plan
+                c_plan = _write_cell_safe(ws, r, tc["plan"], mup_plan)
+                if mup_plan:
+                    c_plan.font = _regular_font(base_font, color=C.RED)
+                mup_prem = rr.inv_premium if rr.inv_premium is not None else census_prem
+                if mup_prem is not None:
+                    c_prem = _write_cell_safe(ws, r, tc["premium"], mup_prem)
+                    c_prem.number_format = "$#,##0.00"
+                    c_prem.alignment = Alignment(vertical="center", horizontal="right")
+                    c_prem.font = _regular_font(base_font, color=C.RED)
+                else:
+                    _write_cell_safe(ws, r, tc["premium"], None)
+            else:
+                _write_cell_safe(ws, r, tc["plan"], census_plan)
+                if census_prem is not None:
+                    c_prem = _write_cell_safe(ws, r, tc["premium"], census_prem)
+                    c_prem.number_format = "$#,##0.00"
+                    c_prem.alignment = Alignment(vertical="center", horizontal="right")
+                else:
+                    _write_cell_safe(ws, r, tc["premium"], None)
+
+            if "email" in tc:
+                emp_email = _person_extra_field(p, "email", "employee_email", "work_email")
+                _write_cell_safe(ws, r, tc["email"], str(emp_email).strip() if emp_email else None)
+
+        # ---- Comparison columns R..Z (resolved dynamically via comp_cols) ----
+        rr = results.get(id(p)) if p.role == "EE" else None
+        if p.role == "EE":
             notes = list(p.notes)
             if rr:
-                notes = notes + rr.notes
-                base = comp_start_col  # Col M (13)
-                ws.cell(r, base, rr.inv_name or None)                                # Col M (13): Invoice Employee Name
-                m_val = None
-                if rr.match_pct is not None:
-                    m_val = 1 if rr.match_pct >= 100 else (0 if rr.match_pct == 0 else (round(rr.match_pct / 100.0, 2) if rr.match_pct > 1 else rr.match_pct))
-                m = ws.cell(r, base + 1, m_val)
-                m.number_format = "0%"
-                if m_val == 1:
-                    m.font = Font(name=base_font.name, sz=base_font.sz, bold=True, color=C.GREEN)
-                elif m_val is not None and m_val >= 0.8:
-                    m.font = Font(name=base_font.name, sz=base_font.sz, bold=True, color=C.ORANGE)
-                elif m_val is not None:
-                    m.font = Font(name=base_font.name, sz=base_font.sz, bold=True, color=C.RED)
+                notes = notes + list(rr.notes)
+                used_mup = bool(rr.used_most_used_plan)
+                has_actual_inv = (rr.inv is not None) and (not used_mup)
 
-                plan_cell = ws.cell(r, base + 2, rr.plan or None)                   # Col O (15): Invoice Plan
-                if rr.used_most_used_plan and rr.plan:
-                    plan_cell.font = Font(name=base_font.name, sz=base_font.sz, color=C.RED)
-                ws.cell(r, base + 3, rr.tier or None)                                # Col P (16): Invoice Tier
-                ws.cell(r, base + 4, rr.status or None)                              # Col Q (17): Invoice Status
-                if rr.inv_premium is not None:
-                    prem_cell = ws.cell(r, base + 5, rr.inv_premium)                 # Col R (18): Invoice Premium
-                    prem_cell.number_format = '#,##0.00'
-                    if rr.used_most_used_plan:
-                        prem_cell.font = Font(name=base_font.name, sz=base_font.sz, color=C.RED)
-                if rr.renewal_premium is not None:
-                    ws.cell(r, base + 6, rr.renewal_premium).number_format = '#,##0.00' # Col S (19): Renewal Premium
-                res = ws.cell(r, base + 7, rr.result or None)                        # Col T (20): Comparison Result
-                if rr.result == "Match":
-                    res.font = Font(name=base_font.name, sz=base_font.sz, bold=True, color=C.GREEN)
-                elif rr.result in ("Eligibility Conflict", "Missing From Census", "Invoice Employee Not Found In Census") or rr.result_red:
-                    res.font = Font(name=base_font.name, sz=base_font.sz, bold=True, color=C.RED)
-            _set_notes(ws.cell(r, comp_start_col + 8), notes, base_font)             # Col U (21): Notes
+                if "inv_name" in comp_cols:
+                    _write_cell_safe(ws, r, comp_cols["inv_name"], rr.inv_name or None)
+                if "match_pct" in comp_cols:
+                    m_val = _normalize_match_pct(rr.match_pct)
+                    m_cell = _write_cell_safe(ws, r, comp_cols["match_pct"], m_val)
+                    m_cell.number_format = "0%"
+                    if m_val == 1.0:
+                        m_cell.font = _regular_font(base_font, color=C.GREEN)
+                    elif m_val is not None and m_val >= 0.8:
+                        m_cell.font = _regular_font(base_font, color=C.ORANGE)
+                    elif m_val is not None:
+                        m_cell.font = _regular_font(base_font, color=C.RED)
+                if "inv_tier" in comp_cols:
+                    _write_cell_safe(ws, r, comp_cols["inv_tier"], _normalize_rapt_tier(rr.tier) if has_actual_inv else None)
+                if "inv_status" in comp_cols:
+                    _write_cell_safe(ws, r, comp_cols["inv_status"], (rr.status or None) if has_actual_inv else None)
+                if "result" in comp_cols:
+                    res_cell = _write_cell_safe(ws, r, comp_cols["result"], rr.result or None)
+                    if rr.result == "Match":
+                        res_cell.font = _regular_font(base_font, color=C.GREEN)
+                    elif rr.result in ("Eligibility Conflict", "Missing From Census", "Invoice Employee Not Found In Census") or rr.result_red:
+                        res_cell.font = _regular_font(base_font, color=C.RED)
+                if "inv_plan" in comp_cols:
+                    # Section 8.5 / 16.2A: Column X is invoice-side plan ONLY (never Most Used Plan)
+                    inv_plan_val = (
+                        (rr.inv.raw_plan or rr.inv.plan or rr.plan)
+                        if (has_actual_inv and rr.inv is not None)
+                        else (rr.plan if (not used_mup and rr.inv_name and rr.plan) else None)
+                    )
+                    _write_cell_safe(ws, r, comp_cols["inv_plan"], inv_plan_val or None)
+                if "inv_premium" in comp_cols:
+                    # Section 8.5 / 16.2A: Column Y is invoice-side premium ONLY (never Most Used Plan)
+                    inv_prem_val = rr.inv_premium if (not used_mup and rr.inv_premium is not None) else None
+                    if inv_prem_val is not None:
+                        yp = _write_cell_safe(ws, r, comp_cols["inv_premium"], inv_prem_val)
+                        yp.number_format = "$#,##0.00"
+                        yp.alignment = Alignment(vertical="center", horizontal="right")
+                if "renewal_premium" in comp_cols and rr.renewal_premium is not None:
+                    zp = _write_cell_safe(ws, r, comp_cols["renewal_premium"], rr.renewal_premium)
+                    zp.number_format = "$#,##0.00"
+                    zp.alignment = Alignment(vertical="center", horizontal="right")
+            if "notes" in comp_cols:
+                _set_notes(ws.cell(r, comp_cols["notes"]), notes, base_font)
         else:
-            for col_idx in range(comp_start_col, comp_start_col + len(C.COMPARISON_HEADERS)):
-                ws.cell(r, col_idx, None)
-            res = ws.cell(r, comp_start_col + 7, "Dependent")                        # Col T (20): Comparison Result
-            res.font = Font(name=base_font.name, sz=base_font.sz)
+            for col_idx in comp_cols.values():
+                _write_cell_safe(ws, r, col_idx, None)
+            if "result" in comp_cols:
+                res_cell = _write_cell_safe(ws, r, comp_cols["result"], "Dependent")
+                res_cell.font = _regular_font(base_font)
 
         if tracer:
             tracer.record_workbook_output(
@@ -327,584 +724,1061 @@ def write_census_sheet(ws, census: Census, prospect: Prospect, results: dict[int
                 (rr.tier if rr else "") if p.role == "EE" else "",
                 (rr.inv_premium if rr else None) if p.role == "EE" else None,
                 (rr.renewal_premium if rr else None) if p.role == "EE" else None,
-                (rr.result if rr else "") if p.role == "EE" else "Dependent"
+                (rr.result if rr else "") if p.role == "EE" else "Dependent",
             )
 
-
-# ================================================================ summary ===
-class _Sheet:
-    def __init__(self, ws):
-        self.ws, self.r = ws, 1
-
-    def title(self, text):
-        c = self.ws.cell(self.r, 1, text)
-        c.font = Font(name="Segoe UI", sz=14, bold=True, color="FF1F3864")
-        self.r += 2
-
-    def section(self, text, width=6):
-        for col in range(1, width + 1):
-            self.ws.cell(self.r, col).fill = SEC_FILL
-        c = self.ws.cell(self.r, 1, text)
-        c.font = Font(name="Segoe UI", sz=12, bold=True)
-        self.r += 1
-
-    def header(self, labels):
-        for i, lab in enumerate(labels, 1):
-            c = self.ws.cell(self.r, i, lab)
-            c.fill, c.border = HDR_FILL, BOX
-            c.font = Font(name="Segoe UI", sz=10, bold=True, color="FFFFFFFF")
-            c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-        self.r += 1
-
-    def row(self, vals, red=False, fmt=None):
-        for i, v in enumerate(vals, 1):
-            c = self.ws.cell(self.r, i, v)
-            c.border = BOX
-            c.font = Font(name="Segoe UI", sz=10, color=C.RED if red else "FF000000")
-            c.alignment = Alignment(wrap_text=True, vertical="top", horizontal="left" if i == 1 else "center")
-            if fmt and i in fmt and isinstance(v, (int, float)):
-                c.number_format = fmt[i]
-        self.r += 1
-
-    def line(self, text, red=False):
-        c = self.ws.cell(self.r, 1, text)
-        c.font = Font(name="Segoe UI", sz=10, color=C.RED if red else "FF000000")
-        self.r += 1
-
-    def gap(self):
-        self.r += 1
-
-
-def write_summary_sheet(wb, census: Census, prospect: Prospect, F: Findings, audit: dict,
-                        results: dict[int, RowResult] | None = None, template_label: str = "") -> None:
-    ws = wb.create_sheet("Summary")
-    s = _Sheet(ws)
-    cnt = F.counters
-    res_map = results or {}
-
-    carrier_disp = prospect.current_carrier or template_label or "FL Blue / RAPT"
-    title_text = f"{prospect.company or 'Prospect'} - Census vs. Invoice Summary"
-    if "florida blue" in carrier_disp.lower() or "rapt" in carrier_disp.lower():
-        title_text += " (Florida Blue / RAPT)"
+    # 6. Full thin borders over A20:Z(last_data_row), zero bold data cells, auto-fit, clear freeze panes
+    if last_data_row >= first_data_row:
+        _apply_range_borders(ws, hdr_row, last_data_row, 1, last_col, side=THIN)
+        for rr_i in range(first_data_row, last_data_row + 1):
+            for cc_i in range(1, last_col + 1):
+                _clear_bold_on_cell(ws.cell(rr_i, cc_i))
+        _autofit_table_columns(
+            ws, 1, last_col, hdr_row, first_data_row, last_data_row,
+            min_width=8.0, max_width=50.0, wrap_cols=wrap_cols, preserve_header_widths=True,
+        )
     else:
-        title_text += f" ({carrier_disp})"
-    s.title(title_text)
+        _apply_range_borders(ws, hdr_row, hdr_row, 1, last_col, side=THIN)
 
-    # ---- 1. Findings Summary
-    s.section("Findings Summary")
-    s.header(["Metric", "Value"])
-    eff = prospect.effective_date.strftime("%m/%d/%Y") if hasattr(prospect.effective_date, "strftime") else str(prospect.effective_date or "")
-    eff_dt = prospect.effective_date
-    census_emps = [p for p in census.employees if not p.invoice_only and not p.is_duplicate and not str(getattr(p, "disposition", "") or "").startswith("EXCLUDE_")]
-    med_deps = [d for d in census.dependents if not d.is_duplicate and not getattr(d, "disposition", "").startswith("EXCLUDE_")]
-    enrolled_count = sum(1 for p in census_emps if p.coverage in C.ACTIVE_TIERS)
-    wp_count = sum(1 for p in census_emps if p.coverage == "WP")
-    wo_count = sum(1 for p in census_emps if p.coverage == "WO")
-    ne_count = sum(1 for p in census_emps if p.coverage == "NE")
-    rc_count = sum(1 for p in census_emps if p.coverage == "RC")
+    ws.freeze_panes = None
 
-    ren_disp = ""
-    ren_dt_src = F.renewal_effective or (getattr(prospect, "renewal_date", None) if (F.renewal_required or getattr(prospect, "is_peo", False) or getattr(prospect, "current_carrier", "")) else None)
-    if ren_dt_src:
-        ren_disp = ren_dt_src.strftime("%m/%d/%Y") if hasattr(ren_dt_src, "strftime") else str(ren_dt_src)
-        if prospect.current_carrier:
-            ren_disp += f" ({prospect.current_carrier})"
-    elif not F.renewal_required:
-        ren_disp = "N/A - renewal not required"
 
-    ren_missing_disp = "N/A - renewal not required" if not F.renewal_required else cnt.get("missing_renewal", 0)
+# ============================================================ Summary Sheet ===
+def _init_blank_summary_sheet(ws) -> None:
+    """Initialize a brand-new Summary Sheet with exact Section 23 Rows 1-21 layout
+    (used ONLY when a unit test supplies a synthetic blank openpyxl.Workbook without templates)."""
+    base_cal = Font(name="Calibri", sz=11, bold=False, color="FF000000")
+    bold_cal = Font(name="Calibri", sz=11, bold=True, color="FF000000")
+    sec_font = Font(name="Calibri", sz=11, bold=True, color="FFFFFFFF")
 
-    rows = [
-        ("Census Employees (full-time, in output)", len(census_emps)),
-        ("Census Dependents (medical)", len(med_deps)),
-        ("Invoice Employees", F.invoice_employee_count),
-        ("Selected Invoice", F.selected_invoice),
-        ("Selected Invoice Period", F.invoice_period),
-        ("Renewal Effective Date", ren_disp),
-        ("Number of Missing Census Employees (on invoice, not in census)", cnt.get("missing_census", 0)),
-        ("Number of Missing Invoice Employees (in census, not on invoice)", cnt.get("missing_invoice", 0)),
-        ("Number of Name Mismatches", cnt.get("name_mismatch", 0)),
-        ("Number of Tier Mismatches", cnt.get("tier_mismatch", 0)),
-        ("Number of Coverage Mismatches", cnt.get("coverage_mismatch", 0) + cnt.get("coverage_status_mismatch", 0)
-         + cnt.get("dependent_mismatch", 0)),
-        ("Number of Dependents Without Subscriber Match", len(census.unassigned_dependents)),
-        ("Number of Premium Discrepancies", cnt.get("premium_discrepancy", 0)),
-        ("Number of Employees Missing Renewal Rates", ren_missing_disp),
-        ("Employees Processed Through Most Used Plan Logic", cnt.get("most_used", 0)),
+    ws.merge_cells("A1:D1")
+    ws["A1"] = "Census Comparison Summary"
+    ws["A1"].font = Font(name="Calibri", sz=14, bold=True, color="FF000000")
+    ws["A1"].alignment = Alignment(horizontal="center", vertical="center")
+    ws.row_dimensions[1].height = 24.0
+
+    def _sec(r: int, title: str):
+        ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=4)
+        c = ws.cell(r, 1, title)
+        c.font = sec_font
+        c.fill = SEC_FILL
+        c.alignment = Alignment(horizontal="left", vertical="center")
+        ws.row_dimensions[r].height = 20.1
+        _apply_merged_box_border(ws, r, r, 1, 4, side=THIN)
+
+    def _kv(r: int, label: str, *, merge_bd: bool = False, fmt: str = "0", align_h: str = "center"):
+        a = ws.cell(r, 1, label)
+        a.font = bold_cal
+        a.alignment = Alignment(horizontal="left", vertical="center")
+        _ensure_thin_border(a, side=THIN)
+        b = ws.cell(r, 2, None)
+        b.font = base_cal
+        b.number_format = fmt
+        b.alignment = Alignment(horizontal=align_h, vertical="center")
+        if merge_bd:
+            ws.merge_cells(start_row=r, start_column=2, end_row=r, end_column=4)
+            _apply_merged_box_border(ws, r, r, 2, 4, side=THIN)
+        else:
+            _ensure_thin_border(b, side=THIN)
+
+    _sec(3, "Prospect Overview")
+    _kv(4, "Prospect Name:", merge_bd=True, fmt="General", align_h="left")
+    _kv(5, "Address:", merge_bd=True, fmt="General", align_h="left")
+    _kv(6, "Total Employees:", fmt="0", align_h="center")
+
+    _sec(8, "Employee and Enrollment Summary")
+    _kv(9, "Enrolled Employees:")
+    _kv(10, "Other Employees Not Enrolled:")
+    _kv(11, "Waiting Period (WP):")
+    _kv(12, "Waived (WO):")
+    _kv(13, "Not Eligible (NE):")
+    _kv(14, "Refused Coverage (RC):")
+    _kv(15, "Coverage Not Determined:")
+    _kv(16, "WP Employees With Elected Plan:")
+    _kv(17, "WP Employees Missing Plan Election:")
+    _kv(18, "Enrollment Percentage:", fmt="0.0%", align_h="right")
+
+    _sec(20, "Lives Covered")
+    _kv(21, "Lives Covered:")
+
+    _sec(23, "Current Plan Enrollment and Rate Tables")
+    if ws.views.sheetView:
+        ws.views.sheetView[0].showGridLines = False
+
+
+def _clear_summary_below(ws, start_row: int) -> None:
+    """Clear any leftover rows/merges from `start_row` downward before rebuilding Sections 4-6."""
+    for rng in list(ws.merged_cells.ranges):
+        if rng.min_row >= start_row:
+            ws.unmerge_cells(str(rng))
+    if ws.max_row >= start_row:
+        for r in range(start_row, ws.max_row + 1):
+            for c in range(1, max(ws.max_column, 6) + 1):
+                cell = ws.cell(r, c)
+                cell.value = None
+                cell.fill = PatternFill(fill_type=None)
+                cell.border = Border()
+            ws.row_dimensions[r].height = None
+
+
+def _build_discrepancy_rows(
+    census: Census,
+    results: dict[int, RowResult],
+    F: Findings,
+    prospect: Prospect,
+    *,
+    is_marsh: bool,
+) -> list[tuple[int, str, str, str, str, bool]]:
+    """Collect material discrepancies in the exact Section 23.6 15-type order.
+
+    Returns tuples of `(order_idx, disc_type, who, plan_tier, detail, is_red)`.
+    Numbers 1-15 control grouping order & critical red coloring and are NOT written in the cell.
+    """
+    rows: list[tuple[int, str, str, str, str, bool]] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def _add(order_idx: int, dtype: str, who: str, plan_tier: str, detail: str, is_red: bool) -> None:
+        key = (dtype.lower(), who.strip().lower(), detail.strip().lower()[:80])
+        if key in seen:
+            return
+        seen.add(key)
+        rows.append((order_idx, dtype, who, plan_tier, detail, is_red))
+
+    def _fmt_tier(t: str) -> str:
+        t_u = (t or "").strip().upper()
+        if is_marsh and t_u in ("FAM", "FAMILY"):
+            return "EF"
+        if not is_marsh and t_u in ("EF", "FAMILY"):
+            return "FAM"
+        return t_u
+
+    def _pt_label(plan: str, tier: str) -> str:
+        p_s = (plan or "").strip()
+        t_s = _fmt_tier(tier)
+        if p_s and t_s:
+            return f"{p_s} / {t_s}"
+        return p_s or t_s
+
+    canonical_emps = [
+        e for e in census.employees
+        if not getattr(e, "invoice_only", False)
+        and not getattr(e, "is_duplicate", False)
+        and not str(getattr(e, "disposition", "") or "").startswith("EXCLUDE_")
     ]
-    for k, v in rows:
-        s.row([k, v])
-    s.gap()
+    have_invoice = bool(F.selected_invoice or F.invoice_employee_count)
 
-    # ---- 2. Findings Notes
-    if F.notes:
-        s.section("Findings Notes")
-        for n in F.notes:
-            if not F.renewal_required and "no renewal document was provided" in str(n).lower():
+    # 1. Census Employee Not Found On Invoice (RED)
+    if have_invoice:
+        for e in canonical_emps:
+            cov_u = (e.coverage or "").strip().upper()
+            if cov_u not in C.ACTIVE_TIERS and cov_u != "EF":
                 continue
-            s.line(n, red=False)
-        s.gap()
+            rr = results.get(id(e))
+            if rr is None or rr.inv is None:
+                plan_lbl = _clean_plan_text(e.plan) or (rr.plan if rr else "") or ""
+                detail = "Enrolled census employee absent from selected invoice."
+                if rr and rr.used_most_used_plan:
+                    mup_p = rr.plan or plan_lbl
+                    mup_amt = f" (${rr.inv_premium:,.2f}/mo)" if rr.inv_premium is not None else ""
+                    detail = f"Enrolled census employee absent from selected invoice. Most Used Plan Assigned ({mup_p}{mup_amt})."
+                _add(1, "Census Employee Not Found On Invoice", e.display, _pt_label(plan_lbl, cov_u), detail, True)
 
-    # ---- 3. Plan Level Tables
-    plans = sorted({p for (p, _t) in list(F.plan_enrollment) + list(F.plan_rates) if p})
-    for plan in plans:
-        plan_label = F.plan_display_names.get(plan, plan)
-        s.section(f"Plan Level Table - {plan_label}")
-        s.header(["Tier", "Enrollment Count (Census)", "Invoice Count", "Invoice Premium", "Renewal Premium"])
-        start_row = s.r
-        for t in C.ACTIVE_TIERS:
-            census_cnt = F.plan_enrollment.get((plan, t), 0)
-            inv_cnt = sum(1 for e in census.people if getattr(e, "invoice_only", False) and e.plan == plan and (e.coverage == t or t == "EE")) + (census_cnt if plan in [p for (p, _t) in F.plan_rates] else 0)
-            inv_prem = F.plan_rates.get((plan, t))
-            ren_prem = F.renewal_rates.get((plan, t)) if F.renewal_required else None
-            s.row([t, census_cnt, inv_cnt, inv_prem, ren_prem], fmt={4: "#,##0.00", 5: "#,##0.00"})
-        end_row = s.r - 1
-        s.row(["Total", f"=SUM(B{start_row}:B{end_row})", f"=SUM(C{start_row}:C{end_row})", f"=SUM(D{start_row}:D{end_row})", None],
-              fmt={4: "#,##0.00"})
-        
-        # Check if invoice-only employee is on this plan
-        inv_only_on_plan = [p for p in census.people if getattr(p, "invoice_only", False) and p.plan == plan]
-        if inv_only_on_plan:
-            p_names = ", ".join(f"{p.first} {p.last}".strip() for p in inv_only_on_plan)
-            # Sum actual matched employee premiums for this plan (exact for both composite AND age-banded plans!)
-            matched_plan_prems = [
-                float(res_map[id(e)].inv_premium)
-                for e in census_emps
-                if id(e) in res_map and res_map[id(e)].inv is not None
-                and res_map[id(e)].inv_premium is not None
-                and (res_map[id(e)].plan or e.plan) == plan
-            ]
-            if matched_plan_prems:
-                census_match_prem = round(sum(matched_plan_prems), 2)
-            else:
-                census_match_prem = sum((F.plan_rates.get((plan, t)) or 0.0) * F.plan_enrollment.get((plan, t), 0) for t in C.ACTIVE_TIERS)
-            has_term_ev = any(
-                "term" in " ".join(str(n[0]).lower() for n in (res_map[id(p)].notes if id(p) in res_map else []))
-                for p in inv_only_on_plan
-            )
-            term_tag = "invoice-only; reported term" if has_term_ev else "invoice-only; confirmation requested"
-            s.line(f"{plan_label} invoice count includes {p_names} ({term_tag}). Census-matched {plan_label} premium = ${census_match_prem:,.2f}.")
-        s.gap()
-
-    # ---- 4. Premium Change Analysis
-    s.section("Premium Change Analysis")
-    if not F.renewal_required:
-        _peo_nm = (getattr(prospect, "peo_name", "") or "").strip()
-        _has_peo = bool(getattr(prospect, "is_peo", False) or (_peo_nm and _peo_nm.lower() not in {"no", "none", "n/a", "na", "direct", "not applicable"}))
-        if _has_peo:
-            _ren_dt_lbl = ""
-            _ren_src = F.renewal_effective or getattr(prospect, "renewal_date", None)
-            if _ren_src:
-                _ren_dt_lbl = _ren_src.strftime("%m/%d/%Y") if hasattr(_ren_src, "strftime") else str(_ren_src)
-            _peo_tag = f"current PEO {_peo_nm}; " if _peo_nm else "current PEO; "
-            _dt_tag = f"renewal date {_ren_dt_lbl} is more than 90 days out" if _ren_dt_lbl else "renewal date is more than 90 days out"
-            _ren_reason = f"{_peo_tag}{_dt_tag}"
-        else:
-            _ren_reason = "prospect not currently with a PEO"
-        s.line(f"Not applicable - renewal not required ({_ren_reason}); renewal rates not populated.")
-    else:
-        s.header(["Tier", "Current Premium", "Renewal Premium", "Difference", "% Change"])
-        for plan in plans:
-            plan_label = F.plan_display_names.get(plan, plan)
-            for t in C.ACTIVE_TIERS:
-                cur, ren = F.plan_rates.get((plan, t)), F.renewal_rates.get((plan, t))
-                diff = pct = None
-                if cur is not None and ren is not None:
-                    diff = round(ren - cur, 2)
-                    pct = round(diff / cur, 4) if cur else None
-                s.row([f"{plan_label} - {t}", cur, ren, diff, pct], fmt={2: "#,##0.00", 3: "#,##0.00", 4: "#,##0.00", 5: "0.0%"})
-    s.gap()
-
-    # ---- 5. Premium Reconciliation
-    s.section("Premium Reconciliation")
-    s.header(["Item", "Amount"])
-    r_matched = s.r
-    matched_lbl = f"Census-matched monthly premium ({enrolled_count} enrolled employees)"
-    s.row([matched_lbl, F.census_matched_premium or 0.0], fmt={2: "#,##0.00"})
-
-    r_cur = s.r
-    cur_lbl = f"Invoice current charges {F.invoice_period}".strip()
-    s.row([cur_lbl, F.invoice_current_charges or 0.0], fmt={2: "#,##0.00"})
-
-    r_diff = s.r
-    inv_only_emps = [p for p in census.people if getattr(p, "invoice_only", False)]
-    if inv_only_emps:
-        if len(inv_only_emps) <= 3:
-            _inv_names = "; ".join(f"{emp.last}, {emp.first}".strip(", ") for emp in inv_only_emps)
-            diff_lbl = f"Difference ({_inv_names} - invoice only)"
-        else:
-            diff_lbl = f"Difference ({len(inv_only_emps)} invoice-only employees)"
-    else:
-        diff_lbl = "Difference (invoice only employees)"
-    s.row([diff_lbl, f"=B{r_cur}-B{r_matched}"], fmt={2: "#,##0.00"})
-
-    if getattr(F, "invoice_non_medical_charges", None) is not None:
-        r_nm = s.r
-        s.row([F.invoice_non_medical_label or "Invoice non-medical charges", F.invoice_non_medical_charges], fmt={2: "#,##0.00"})
-        if getattr(F, "invoice_unexplained_adjustment", None) is not None:
-            r_unexp = s.r
-            s.row([F.invoice_unexplained_label or "Invoice-level credit / adjustment (unexplained)", F.invoice_unexplained_adjustment], fmt={2: "#,##0.00"})
-            s.row(["Invoice total balance due", f"=B{r_cur}+B{r_nm}+B{r_unexp}"], fmt={2: "#,##0.00"})
-        else:
-            s.row(["Invoice total balance due", f"=B{r_cur}+B{r_nm}"], fmt={2: "#,##0.00"})
-    else:
-        r_adj = s.r
-        if getattr(F, "invoice_adjustments_label", ""):
-            retro_lbl = F.invoice_adjustments_label
-        else:
-            retro_desc = ""
-            if inv_only_emps:
-                emp0 = inv_only_emps[0]
-                rr0 = res_map.get(id(emp0))
-                inv0_retro = getattr(getattr(rr0, "inv", None), "retro_amount", 0.0) if rr0 else 0.0
-                if inv0_retro:
-                    sp = getattr(emp0, "service_period", "") or (emp0.raw_data.get("service_period", "") if emp0.raw_data else "")
-                    retro_desc = f" ({emp0.last} retro ADD {sp})".replace("  ", " ").rstrip()
-            retro_lbl = f"Invoice current adjustments{retro_desc}"
-        s.row([retro_lbl, F.invoice_retro_adjustments or 0.0], fmt={2: "#,##0.00"})
-        s.row(["Invoice total balance due", f"=B{r_cur}+B{r_adj}"], fmt={2: "#,##0.00"})
-    s.gap()
-
-    # ---- 6. Census Audit
-    s.section("Census Audit")
-    s.header(["Metric", "Count"])
-    pt_excluded_cnt = len({id(p) for p in census.employees if str(getattr(p, "disposition", "") or "").startswith("EXCLUDE_")} | {id(p) for p in getattr(census, "excluded_employees", [])})
-    for k, v in [("Source Employees", audit["src_employees"]),
-                 ("Output Employees", audit["out_employees"]),
-                 ("Source Dependents", audit["src_dependents"]),
-                 ("Output Dependents", audit["out_dependents"]),
-                 ("Missing Employees", audit["missing_employees"]),
-                 ("Added Invoice Employees", 0),
-                 ("Invoice-Only Discrepancies (Not Added to Census)", cnt.get("missing_census", 0)),
-                 ("Duplicate Employees", census.duplicate_employees),
-                 ("Unassigned Dependents", len(census.unassigned_dependents)),
-                 ("Part-Time / Seasonal / Intern Excluded", pt_excluded_cnt)]:
-        s.row([k, v], red=(k in {"Duplicate Employees", "Unassigned Dependents", "Missing Employees"} and v > 0))
-    s.gap()
-
-    # ---- 7. Eligibility & Participation
-    s.section("Eligibility & Participation")
-    s.header(["Status", "Count"])
-    start_ep = s.r
-    s.row(["Enrolled (EE/ES/EC/FAM)", enrolled_count])
-    s.row(["Waiting Period (WP)", wp_count])
-    s.row(["Waived (WO)", wo_count])
-    s.row(["Not Eligible (NE)", ne_count])
-    s.row(["Refused Coverage (RC)", rc_count])
-    end_ep = s.r - 1
-    s.row(["Total Full-Time Eligible", f"=SUM(B{start_ep}:B{end_ep})"])
-    s.gap()
-
-    # ---- 8. Waiting Period Employees
-    s.section("Waiting Period Employees")
-    s.header(["Metric", "Count"])
-    wp_emps = [e for e in census.employees if e.coverage == "WP"]
-    wp_elected = sum(1 for e in wp_emps if e.plan and e.plan not in ("", "NA", "N/A"))
-    wp_missing = len(wp_emps) - wp_elected
-    s.row(["Total WP Employees", len(wp_emps)])
-    s.row(["WP Employees With Elected Plan", wp_elected])
-    s.row(["WP Employees Missing Plan Election", wp_missing])
-    s.gap()
-    if wp_emps:
-        s.header(["Employee", "Date of Hire", "Census Status", "Elected Plan", "Note"])
-        for e in wp_emps:
-            doh_str = e.hire_date.strftime("%m/%d/%Y") if e.hire_date else ""
-            c_stat = e.cov_raw or "Not Eligible"
-            plan_str = e.plan or "None provided"
-            s.row([f"{e.last}, {e.first}", doh_str, c_stat, plan_str, f"Eligible {eff} per broker email" if eff else "Waiting period employee"])
-        s.gap()
-
-    # ---- 9. Dependent Audit
-    s.section("Dependent Audit")
-    s.header(["Subscriber", "Tier", "Dependent", "Relationship", "DOB", f"Age at {eff}" if eff else "Age"])
-    for dep in census.dependents:
-        sub_name = f"{dep.employee.last}, {dep.employee.first} (Row {dep.employee.row_no})" if dep.employee else "Unassigned"
-        sub_tier = dep.coverage or (dep.employee.coverage if dep.employee else "")
-        d_dob_str = dep.dob.strftime("%m/%d/%Y") if dep.dob else ""
-        age_val = None
-        if dep.dob and eff_dt:
-            age_val = eff_dt.year - dep.dob.year - ((eff_dt.month, eff_dt.day) < (dep.dob.month, dep.dob.day))
-        s.row([sub_name, sub_tier, f"{dep.last}, {dep.first}", dep.role, d_dob_str, age_val])
-    s.gap()
-
-    # ---- 10. Exception Report
-    s.section("Exception Report")
-    s.header(["Exception Type", "Employee", "Detail"])
-    
-    # Missing from census
-    inv_only_all = [p for p in census.people if getattr(p, "invoice_only", False)]
-    if inv_only_all:
-        for p in inv_only_all:
-            rr = res_map.get(id(p))
-            prem_str = f", ${rr.inv_premium:,.2f}" if (rr and rr.inv_premium is not None) else ""
-            plan_str = p.plan or "Medical"
-            tier_str = (rr.tier if rr and rr.tier else "Employee Only")
-            is_term = any("recent term" in str(n).lower() or "term" in str(n).lower() for n, _ in (rr.notes if rr else []))
-            term_str = "; broker reports recent term" if is_term else "; demographics not available"
-            s.row(["Employee missing from census", f"{p.last}, {p.first}", f"On invoice ({plan_str}, {tier_str}{prem_str}){term_str}"])
-    else:
-        s.row(["Employee missing from census", "None", ""])
-
-    # Missing from invoice (only when an invoice was actually provided; Section 23.7)
-    have_inv_for_summary = bool(F.selected_invoice or F.invoice_employee_count)
-    missing_inv = (
-        [e for e in census.employees if not e.invoice_only and e.coverage in C.ACTIVE_TIERS and (not res_map.get(id(e)) or res_map[id(e)].inv is None)]
-        if have_inv_for_summary
-        else []
-    )
-    if missing_inv:
-        for e in missing_inv:
-            s.row(["Employees missing from invoice", f"{e.last}, {e.first}", f"Coverage {e.coverage}"])
-    else:
-        s.row(["Employees missing from invoice", "None", ""])
-
-    # Tier mismatches
-    tier_mismatches = [e for e in census.employees if res_map.get(id(e)) and "Tier" in (res_map[id(e)].result or "")]
-    if tier_mismatches:
-        for e in tier_mismatches:
-            s.row(["Tier mismatches", f"{e.last}, {e.first}", res_map[id(e)].result])
-    else:
-        s.row(["Tier mismatches", "None", ""])
-
-    # Coverage mismatches
-    cov_mismatches = [e for e in census.employees if res_map.get(id(e)) and "Coverage" in (res_map[id(e)].result or "")]
-    if cov_mismatches:
-        for e in cov_mismatches:
-            s.row(["Coverage mismatches", f"{e.last}, {e.first}", res_map[id(e)].result])
-    else:
-        s.row(["Coverage mismatches", "None", ""])
-
-    # Invalid dependent structures
-    if census.unassigned_dependents:
-        for d in census.unassigned_dependents:
-            s.row(["Invalid dependent structures", f"{d.last}, {d.first}", "Unassigned dependent - no matching subscriber"])
-    else:
-        s.row(["Invalid dependent structures", "None", ""])
-
-    # Premium discrepancies
-    prem_disc = [e for e in census.employees if res_map.get(id(e)) and any("Premium Discrepancy" in n[0] for n in res_map[id(e)].notes)]
-    if prem_disc:
-        for e in prem_disc:
-            s.row(["Premium discrepancies", f"{e.last}, {e.first}", ""])
-    else:
-        s.row(["Premium discrepancies", "None", ""])
-
-    # Renewal mapping failures
-    if not F.renewal_required:
-        s.row(["Renewal mapping failures", "N/A", "Renewal not required"])
-    elif F.renewal_unmapped_plans:
-        for pl in sorted(F.renewal_unmapped_plans):
-            s.row(["Renewal mapping failures", pl, "Plan not identified in renewal document"])
-    else:
-        s.row(["Renewal mapping failures", "None", ""])
-
-    ws.column_dimensions["A"].width = 54
-    for col, w in zip("BCDE", (32, 24, 24, 16)):
-        ws.column_dimensions[col].width = w
-
-
-    ws.column_dimensions["A"].width = 52
-    for col, w in zip("BCDE", (34, 22, 22, 14)):
-        ws.column_dimensions[col].width = w
-
-
-# ================================================================ Marsh & SBU ===
-def write_marsh_sheet(ws, census: Census, prospect: Prospect, results: dict[int, RowResult]) -> None:
-    from datetime import datetime
-    # 1. Group info block (yellow fields in rows 4-7)
-    today_str = datetime.now().strftime("%m/%d/%Y")
-    ws["B4"].value = today_str
-    if prospect.effective_date:
-        ws["E4"].value = prospect.effective_date.strftime("%m/%d/%Y")
-    if prospect.sales_person:
-        ws["H4"].value = prospect.sales_person
-    if prospect.company:
-        ws["B5"].value = prospect.company
-    ws["E5"].value = len([e for e in census.employees if not e.invoice_only and not e.is_duplicate and not str(getattr(e, "disposition", "") or "").startswith("EXCLUDE_")])
-    if prospect.current_carrier:
-        ws["H5"].value = prospect.current_carrier
-    if prospect.address:
-        ws["B6"].value = prospect.address
-    if prospect.city_state_zip:
-        ws["E6"].value = prospect.city_state_zip
-    if prospect.peo_name:
-        ws["H6"].value = prospect.peo_name
-    if prospect.sic:
-        ws["B7"].value = prospect.sic
-    if prospect.salesforce_id:
-        ws["E7"].value = prospect.salesforce_id
-    if prospect.referral:
-        ws["H7"].value = prospect.referral
-
-    # 2. Comparison headers at row 12 starting Column 11 (Column K)
-    hdr_src = ws.cell(12, 10)  # Col J style donor
-    for k, title in enumerate(C.MARSH_COMPARISON_HEADERS):
-        col = C.MARSH_COMPARISON_START_COL + k
-        c = ws.cell(C.MARSH_HEADER_ROW, col, title)
-        _copy_style(hdr_src, c)
-        c.fill = GREEN_FILL
-        ws.column_dimensions[get_column_letter(col)].width = C.MARSH_COMPARISON_WIDTHS[k]
-
-    body_src = {col: ws.cell(C.MARSH_FIRST_DATA_ROW, col) for col in range(1, 11)}
-    base_font = copy(body_src[2].font)
-
-    # 3. Populate census rows starting at row 14
-    from census_builder import recalculate_row_numbers
-    recalculate_row_numbers(census)
-    row = C.MARSH_FIRST_DATA_ROW
-    had_gap = False
-
+    # 2. Invoice Employee Not Found In Census (RED)
     for p in census.people:
-        if p.is_duplicate or getattr(p, "disposition", "").startswith("EXCLUDE_"):
+        if not getattr(p, "invoice_only", False):
             continue
-        if p.invoice_only and not had_gap:
-            row += 1  # Separate invoice-only discrepancies from confirmed census rows
-            had_gap = True
+        rr = results.get(id(p))
+        who = (rr.inv_name if rr and rr.inv_name else p.display)
+        plan_s = (rr.plan if rr and rr.plan else p.plan) or "Medical"
+        tier_s = _fmt_tier((rr.tier if rr and rr.tier else p.coverage) or "")
+        prem_s = f", ${rr.inv_premium:,.2f}/mo" if (rr and rr.inv_premium is not None) else ""
+        note_blob = " ".join(str(n[0]) for n in (rr.notes if rr else []))
+        if "term" in note_blob.lower():
+            suffix = "; submission notes report termination - confirm removal from billing"
+        else:
+            suffix = "; confirm employment/eligibility (not added to census)"
+        _add(2, "Invoice Employee Not Found In Census", who, _pt_label(plan_s, tier_s), f"Billed on invoice ({plan_s}, {tier_s or 'EE'}{prem_s}){suffix}.", True)
+
+    # Employee-level comparison findings (Types 3, 4, 5, 6, 7, 8, 13)
+    for e in canonical_emps:
+        rr = results.get(id(e))
+        if not rr:
+            continue
+        res_txt = (rr.result or "").strip()
+        res_low = res_txt.lower()
+        plan_s = _clean_plan_text(e.plan) or (rr.plan or "")
+        tier_s = _fmt_tier(e.coverage or "")
+        pt_s = _pt_label(plan_s, tier_s)
+        all_notes = [str(n[0]) for n in list(e.notes) + list(rr.notes)]
+
+        # 3. Eligibility Conflict (RED)
+        if "eligibility conflict" in res_low:
+            _add(3, "Eligibility Conflict", e.display, pt_s, f"Census status {tier_s} conflicts with active medical coverage on invoice.", True)
+
+        # 4. Tier Does Not Match Dependent Structure (RED)
+        if any("dependent" in n.lower() and ("tier" in n.lower() or "structure" in n.lower() or "does not match" in n.lower()) for n in all_notes) or "dependent mismatch" in res_low:
+            dep_note = next((n for n in all_notes if "dependent" in n.lower()), res_txt)
+            _add(4, "Tier Does Not Match Dependent Structure", e.display, pt_s, dep_note, True)
+
+        # 5. Coverage Tier Mismatch (RED)
+        if ("tier" in res_low and "mismatch" in res_low) or any("tier mismatch" in n.lower() for n in all_notes):
+            inv_t = _fmt_tier(rr.tier or "")
+            _add(5, "Coverage Tier Mismatch", e.display, pt_s, f"Census tier {tier_s} vs. invoice tier {inv_t or 'unknown'}.", True)
+
+        # 6. Plan Mismatch (BLACK)
+        if ("plan" in res_low and "mismatch" in res_low) or any("plan mismatch" in n.lower() for n in all_notes):
+            inv_p = (rr.inv.raw_plan or rr.inv.plan) if rr.inv else rr.plan
+            _add(6, "Plan Mismatch", e.display, pt_s, f"Census plan '{plan_s}' vs. invoice plan '{inv_p}'.", False)
+
+        # 7. Current Premium Mismatch (BLACK)
+        if any("premium discrepancy" in n.lower() or "premium mismatch" in n.lower() for n in all_notes):
+            p_note = next((n for n in all_notes if "premium" in n.lower()), "Census premium differs from invoice premium.")
+            _add(7, "Current Premium Mismatch", e.display, pt_s, p_note, False)
+
+        # 8. Renewal Premium Mismatch (BLACK)
+        if any("renewal premium mismatch" in n.lower() for n in all_notes):
+            r_note = next((n for n in all_notes if "renewal" in n.lower()), "Renewal premium discrepancy.")
+            _add(8, "Renewal Premium Mismatch", e.display, pt_s, r_note, False)
+
+        # 12. Demographic Mismatch on employee notes (e.g. invalid ZIP, DOB discrepancy)
+        for n_txt in all_notes:
+            nl = n_txt.lower()
+            if "invalid zip" in nl or "dob discrepancy" in nl:
+                _add(12, "Dependent Relationship or Demographic Mismatch", e.display, pt_s, n_txt, False)
+
+        # 13. Unresolved Employee Match (BLACK) — Match % < 80% or flagged Name Mismatch for Review
+        m_norm = _normalize_match_pct(rr.match_pct)
+        if (
+            (m_norm is not None and m_norm < 0.80 and rr.inv is not None)
+            or "name mismatch" in res_low
+            or any("name mismatch" in n.lower() for n in all_notes)
+        ):
+            nm_note = next((n for n in all_notes if "name mismatch" in n.lower()), f"Census '{e.display}' vs. invoice '{rr.inv_name}'.")
+            _add(13, "Unresolved Employee Match", e.display, pt_s, nm_note, False)
+
+    # 9. Renewal Plan Match Not Identified (RED)
+    if F.renewal_required and F.renewal_unmapped_plans:
+        for upl in sorted(F.renewal_unmapped_plans):
+            _add(9, "Renewal Plan Match Not Identified", "All enrolled on plan", upl, f"Current plan '{upl}' could not be confidently matched to a renewal plan.", True)
+
+    # 10. Duplicate Employee (RED)
+    for p in census.people:
+        if getattr(p, "is_duplicate", False) and p.role == "EE":
+            _add(10, "Duplicate Employee", p.display, _pt_label(p.plan, p.coverage), "Duplicate employee record found in source census (deduplicated).", True)
+
+    # 11. Unassigned Dependent / Unmatched Subscriber (RED)
+    for d in getattr(census, "unassigned_dependents", []) or []:
+        _add(11, "Unassigned Dependent / Unmatched Subscriber", d.display, d.role or "Dependent", "Dependent could not be matched to a subscriber in the census.", True)
+
+    # 12. Dependent Relationship or Demographic Mismatch (RED if invalid family/dependent, else BLACK)
+    for cat, who, detail in list(getattr(F, "exceptions", []) or []):
+        cat_l = str(cat or "").lower()
+        if "dob" in cat_l or "demographic" in cat_l or "zip" in cat_l:
+            _add(12, "Dependent Relationship or Demographic Mismatch", str(who or ""), "", str(detail or ""), False)
+
+    # 14. Missing or Unsupported Plan or Rate Information (BLACK)
+    if have_invoice:
+        missing_rate_emps = [
+            e for e in canonical_emps
+            if (e.coverage or "").strip().upper() in C.ACTIVE_TIERS
+            and results.get(id(e)) and results[id(e)].inv is not None
+            and results[id(e)].inv_premium is None
+        ]
+        if missing_rate_emps and len(missing_rate_emps) <= 5:
+            for e in missing_rate_emps:
+                _add(14, "Missing or Unsupported Plan or Rate Information", e.display, _pt_label(e.plan, e.coverage), "Matched on invoice/BER without a supported monthly medical premium.", False)
+        elif missing_rate_emps:
+            _add(14, "Missing or Unsupported Plan or Rate Information", f"{len(missing_rate_emps)} enrolled employees", "All plans", "Enrollment-only BER/invoice did not supply per-employee monthly medical premiums.", False)
+
+    # 15. Document-Level Limitation (BLACK)
+    for note in list(getattr(F, "notes", []) or []):
+        nl = str(note or "").strip()
+        low = nl.lower()
+        if not nl:
+            continue
+        if not F.renewal_required and ("no renewal document was provided" in low or "renewal is not required" in low):
+            continue
+        if any(k in low for k in (
+            "no invoice was provided",
+            "invoice file(s) were provided but no employee rows",
+            "renewal is required",
+            "dependent file not provided",
+            "some prospect information fields were not available",
+            "no ghq or rfp was provided",
+            "ghq",
+            "password",
+            "locked",
+            "outdated",
+            "coverage/tier column was found",
+        )):
+            _add(15, "Document-Level Limitation", "Submission Documents", "All plans", nl, False)
+
+    rows.sort(key=lambda x: (x[0], x[2].lower()))
+    return rows
+
+
+def write_summary_sheet(
+    wb,
+    census: Census,
+    prospect: Prospect,
+    F: Findings,
+    audit: dict,
+    results: dict[int, RowResult] | None = None,
+    template_label: str = "",
+) -> None:
+    """Populate the template's existing 'Summary Sheet' using the standardized Section 23 6-section model.
+
+    Preserves Rows 1-21 labels/merges/borders/formats in-place and builds Sections 4, 5 (conditional),
+    and 6 cleanly below Row 22. Never creates a legacy 'Summary' sheet or unauthorized extra sections.
+    """
+    is_marsh = (
+        C.MARSH_CENSUS_SHEET in wb.sheetnames
+        or "marsh" in (template_label or "").lower()
+        or "cigna" in (template_label or "").lower()
+    )
+    sheet_name = C.MARSH_SUMMARY_SHEET if is_marsh else C.RAPT_SUMMARY_SHEET
+    if sheet_name in wb.sheetnames:
+        ws = wb[sheet_name]
+    else:
+        ws = wb.create_sheet(sheet_name)
+        _init_blank_summary_sheet(ws)
+
+    res_map = results or {}
+    cal_regular = Font(name="Calibri", sz=11, bold=False, color="FF000000")
+    cal_bold = Font(name="Calibri", sz=11, bold=True, color="FF000000")
+    sec_font = Font(name="Calibri", sz=11, bold=True, color="FFFFFFFF")
+
+    # ---- Canonical counts (reconciled strictly to finalized census) ----
+    census_emps = [
+        p for p in census.employees
+        if not getattr(p, "invoice_only", False)
+        and not getattr(p, "is_duplicate", False)
+        and not str(getattr(p, "disposition", "") or "").startswith("EXCLUDE_")
+    ]
+    med_deps = [
+        d for d in census.dependents
+        if not getattr(d, "is_duplicate", False)
+        and not str(getattr(d, "disposition", "") or "").startswith("EXCLUDE_")
+    ]
+
+    active_codes = {"EE", "ES", "EC", "FAM", "EF"}
+    enrolled_emps = [p for p in census_emps if (p.coverage or "").strip().upper() in active_codes]
+    wp_emps = [p for p in census_emps if (p.coverage or "").strip().upper() == "WP"]
+    wo_emps = [p for p in census_emps if (p.coverage or "").strip().upper() == "WO"]
+    ne_emps = [p for p in census_emps if (p.coverage or "").strip().upper() == "NE"]
+    rc_emps = [p for p in census_emps if (p.coverage or "").strip().upper() == "RC"]
+
+    total_emps = len(census_emps)
+    enrolled_cnt = len(enrolled_emps)
+    wp_cnt = len(wp_emps)
+    wo_cnt = len(wo_emps)
+    ne_cnt = len(ne_emps)
+    rc_cnt = len(rc_emps)
+    undetermined_cnt = max(0, total_emps - enrolled_cnt - wp_cnt - wo_cnt - ne_cnt - rc_cnt)
+    other_not_enrolled = wp_cnt + wo_cnt + ne_cnt + rc_cnt + undetermined_cnt
+
+    wp_elected = sum(1 for e in wp_emps if _clean_plan_text(e.plan) is not None)
+    wp_missing = wp_cnt - wp_elected
+    enroll_pct = round(enrolled_cnt / total_emps, 4) if total_emps > 0 else None
+
+    # Lives Covered (Section 23.3)
+    enrolled_ids = {id(e) for e in enrolled_emps}
+    linked_enrolled_deps = [d for d in med_deps if d.employee is not None and id(d.employee) in enrolled_ids]
+    # Also count dependents if any dependent rows exist in census (even if all enrolled are EE)
+    has_dep_info = len(med_deps) > 0
+    lives_estimated = False
+    if has_dep_info:
+        lives_covered = enrolled_cnt + len(linked_enrolled_deps)
+    else:
+        tier_lives_map = {"EE": 1, "ES": 2, "EC": 2, "FAM": 3, "EF": 3}
+        lives_covered = sum(tier_lives_map.get((e.coverage or "").strip().upper(), 1) for e in enrolled_emps)
+        # Estimate note applies whenever enrolled employees include EC/FAM/EF or no dependent file was provided
+        lives_estimated = any((e.coverage or "").strip().upper() in ("EC", "FAM", "EF", "ES") for e in enrolled_emps) or (
+            enrolled_cnt > 0 and any("dependent file not provided" in str(n).lower() for n in (F.notes or []))
+        )
+
+    # ---- Populate pre-built Rows 1-21 dynamically by Column A label ----
+    label_to_val: dict[str, tuple[Any, Optional[str], str]] = {
+        "prospectname": (prospect.company or None, None, "left"),
+        "address": (_format_summary_address(prospect) or None, None, "left"),
+        "totalemployees": (total_emps, "0", "center"),
+        "enrolledemployees": (enrolled_cnt, "0", "center"),
+        "otheremployeesnotenrolled": (other_not_enrolled, "0", "center"),
+        "waitingperiodwp": (wp_cnt, "0", "center"),
+        "waivedwo": (wo_cnt, "0", "center"),
+        "noteligiblene": (ne_cnt, "0", "center"),
+        "refusedcoveragerc": (rc_cnt, "0", "center"),
+        "coveragenotdetermined": (undetermined_cnt, "0", "center"),
+        "wpemployeeswithelectedplan": (wp_elected, "0", "center"),
+        "wpemployeesmissingplanelection": (wp_missing, "0", "center"),
+        "enrollmentpercentage": (enroll_pct, "0.0%", "right"),
+        "livescovered": (lives_covered, "0", "center"),
+    }
+
+    lives_row = 21
+    for r in range(1, min(ws.max_row + 1, 25)):
+        lbl_raw = ws.cell(r, 1).value
+        if not lbl_raw:
+            continue
+        cell_b = ws.cell(r, 2)
+        # Skip section-heading rows where A:D is merged (e.g., Row 20 'Lives Covered' heading vs Row 21 'Lives Covered:' value)
+        if isinstance(cell_b, MergedCell):
+            continue
+        lk = norm_key(str(lbl_raw).rstrip(":"))
+        if lk in label_to_val:
+            val, num_fmt, align_h = label_to_val[lk]
+            cell_b.value = val
+            cell_b.font = copy(cal_regular)
+            if num_fmt:
+                cell_b.number_format = num_fmt
+            cell_b.alignment = Alignment(horizontal=align_h, vertical="center")
+            if lk == "livescovered":
+                lives_row = r
+
+    # Lives Covered estimate note in C21:D21 (Section 23.3)
+    for rng in list(ws.merged_cells.ranges):
+        if rng.min_row == lives_row and rng.min_col >= 3:
+            ws.unmerge_cells(str(rng))
+    if lives_estimated:
+        fam_code = "EF" if is_marsh else "FAM"
+        est_note = (
+            f"Lives Covered is estimated from employee-level census coverage tiers. "
+            f"One child has been counted for EC and {fam_code} coverage because "
+            f"dependent-level census information was not provided."
+        )
+        ws.merge_cells(start_row=lives_row, start_column=3, end_row=lives_row, end_column=4)
+        c_est = ws.cell(lives_row, 3, est_note)
+        c_est.font = copy(cal_regular)
+        c_est.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+        _apply_merged_box_border(ws, lives_row, lives_row, 3, 4, side=THIN)
+        ws.row_dimensions[lives_row].height = 42.0
+    else:
+        for col_clr in (3, 4):
+            ws.cell(lives_row, col_clr).value = None
+            ws.cell(lives_row, col_clr).border = Border()
+
+    # Keep Row 22 blank, unbordered, unfilled
+    for col_clr in range(1, 5):
+        ws.cell(22, col_clr).value = None
+        ws.cell(22, col_clr).fill = PatternFill(fill_type=None)
+        ws.cell(22, col_clr).border = Border()
+
+    # ---- Section 4: Current Plan Enrollment and Rate Tables (starts Row 23) ----
+    has_prebuilt_sec4 = norm_key(str(ws.cell(23, 1).value or "")) == norm_key("Current Plan Enrollment and Rate Tables")
+    _clear_summary_below(ws, 24 if has_prebuilt_sec4 else 23)
+
+    if not has_prebuilt_sec4:
+        ws.merge_cells("A23:D23")
+        h23 = ws.cell(23, 1, "Current Plan Enrollment and Rate Tables")
+        h23.font = sec_font
+        h23.fill = SEC_FILL
+        h23.alignment = Alignment(horizontal="left", vertical="center")
+        ws.row_dimensions[23].height = 20.1
+        _apply_merged_box_border(ws, 23, 23, 1, 4, side=THIN)
+
+    tier_order = list(C.MARSH_ACTIVE_TIERS if is_marsh else C.ACTIVE_TIERS)
+
+    def _std_summary_tier(raw_t: str) -> str:
+        tu = (raw_t or "").strip().upper()
+        if tu in ("FAM", "EF", "FAMILY"):
+            return "EF" if is_marsh else "FAM"
+        return tu
+
+    def _lookup_rate(rate_dict: dict, plan_keys: list[str], tier_code: str) -> Optional[float]:
+        tier_alts = [tier_code]
+        if tier_code == "EF":
+            tier_alts.append("FAM")
+        elif tier_code == "FAM":
+            tier_alts.append("EF")
+        for pk in plan_keys:
+            if not pk:
+                continue
+            for ta in tier_alts:
+                if (pk, ta) in rate_dict and rate_dict[(pk, ta)] is not None:
+                    return float(rate_dict[(pk, ta)])
+        return None
+
+    # Group enrolled employees by client census plan name (Section 23.4 exact rule)
+    plan_groups: dict[str, dict[str, Any]] = {}
+    for e in enrolled_emps:
+        rr = res_map.get(id(e))
+        t_code = _std_summary_tier(e.coverage)
+        if t_code not in tier_order:
+            continue
+        census_p = _clean_plan_text(e.plan)
+        inv_p = _clean_plan_text(rr.plan if rr else None)
+        raw_inv_p = _clean_plan_text(rr.inv.raw_plan if (rr and rr.inv) else None)
+        # Census plan name controls table title; fallback to invoice/MUP plan name if census plan blank
+        disp_key = (
+            census_p
+            or (F.plan_display_names.get(inv_p) if inv_p else None)
+            or inv_p
+            or raw_inv_p
+            or "Medical Plan (Unspecified)"
+        )
+        # Strip any "(Renewal: ...)" suffix if present so table title stays pure census plan name
+        disp_key = re.sub(r"\s*\(Renewal:[^)]+\)\s*$", "", str(disp_key)).strip() or "Medical Plan (Unspecified)"
+        grp = plan_groups.setdefault(disp_key, {
+            "counts": defaultdict(int),
+            "inv_prems": defaultdict(list),
+            "ren_prems": defaultdict(list),
+            "lookup_keys": set(),
+        })
+        grp["counts"][t_code] += 1
+        grp["lookup_keys"].add(disp_key)
+        if census_p:
+            grp["lookup_keys"].add(census_p)
+        if inv_p:
+            grp["lookup_keys"].add(inv_p)
+        if raw_inv_p:
+            grp["lookup_keys"].add(raw_inv_p)
+        if rr and rr.inv is not None and not rr.used_most_used_plan and rr.inv_premium is not None:
+            inv_t_std = _std_summary_tier(rr.tier or e.coverage)
+            if inv_t_std == t_code:
+                grp["inv_prems"][t_code].append(float(rr.inv_premium))
+        if rr and rr.renewal_premium is not None:
+            inv_t_std = _std_summary_tier(rr.tier or e.coverage)
+            if inv_t_std == t_code:
+                grp["ren_prems"][t_code].append(float(rr.renewal_premium))
+
+    cur_r = 24
+    have_valid_renewal = bool(F.renewal_required and (F.renewal_effective is not None or bool(F.renewal_rates)))
+
+    if not plan_groups:
+        ws.merge_cells(start_row=cur_r, start_column=1, end_row=cur_r, end_column=4)
+        c_np = ws.cell(cur_r, 1, "No current medical plan enrollment.")
+        c_np.font = copy(cal_regular)
+        c_np.alignment = Alignment(horizontal="left", vertical="center")
+        _apply_merged_box_border(ws, cur_r, cur_r, 1, 4, side=THIN)
+        cur_r += 1
+    else:
+        for p_idx, plan_title in enumerate(sorted(plan_groups.keys())):
+            if p_idx > 0:
+                cur_r += 1  # Exactly one blank unbordered row between consecutive plan tables
+            grp = plan_groups[plan_title]
+            keys_list = sorted(grp["lookup_keys"])
+
+            # Determine per-tier rates and whether Renewal Premium column applies to this table
+            tier_rows_data: list[tuple[str, int, Optional[float], Optional[float]]] = []
+            any_ren_rate = False
+            for t in tier_order:
+                cnt_t = int(grp["counts"].get(t, 0))
+                inv_r = _lookup_rate(F.plan_rates, keys_list, t)
+                if inv_r is None and grp["inv_prems"].get(t):
+                    inv_r = round(sum(grp["inv_prems"][t]) / len(grp["inv_prems"][t]), 2)
+                ren_r = None
+                if have_valid_renewal:
+                    ren_r = _lookup_rate(F.renewal_rates, keys_list, t)
+                    if ren_r is None and grp["ren_prems"].get(t):
+                        ren_r = round(sum(grp["ren_prems"][t]) / len(grp["ren_prems"][t]), 2)
+                if ren_r is not None:
+                    any_ren_rate = True
+                tier_rows_data.append((t, cnt_t, inv_r, ren_r))
+
+            show_ren_col = have_valid_renewal and any_ren_rate
+            ncols = 4 if show_ren_col else 3
+
+            # Table title row (bold, #D9E1F2, height 20)
+            ws.merge_cells(start_row=cur_r, start_column=1, end_row=cur_r, end_column=ncols)
+            ct = ws.cell(cur_r, 1, plan_title)
+            ct.font = copy(cal_bold)
+            ct.fill = TBL_TITLE_FILL
+            ct.alignment = Alignment(horizontal="left", vertical="center")
+            ws.row_dimensions[cur_r].height = 20.1
+            _apply_merged_box_border(ws, cur_r, cur_r, 1, ncols, side=THIN)
+            cur_r += 1
+
+            # Column header row (bold, #F2F2F2)
+            col_hdrs = ["Tier Type", "Enrollment Count", "Current Invoice Premium"]
+            if show_ren_col:
+                col_hdrs.append("Renewal Premium")
+            for ci, htxt in enumerate(col_hdrs, 1):
+                ch = ws.cell(cur_r, ci, htxt)
+                ch.font = copy(cal_bold)
+                ch.fill = COL_HDR_FILL
+                ch.alignment = Alignment(horizontal="center" if ci > 1 else "left", vertical="center")
+                _ensure_thin_border(ch, side=THIN)
+            cur_r += 1
+
+            # Tier data rows (regular weight, no fill, all 4 tiers included)
+            for t, cnt_t, inv_r, ren_r in tier_rows_data:
+                c1 = ws.cell(cur_r, 1, t)
+                c1.font = copy(cal_regular)
+                c1.alignment = Alignment(horizontal="left", vertical="center")
+                _ensure_thin_border(c1, side=THIN)
+
+                c2 = ws.cell(cur_r, 2, cnt_t)
+                c2.font = copy(cal_regular)
+                c2.number_format = "0"
+                c2.alignment = Alignment(horizontal="center", vertical="center")
+                _ensure_thin_border(c2, side=THIN)
+
+                c3 = ws.cell(cur_r, 3, inv_r)
+                c3.font = copy(cal_regular)
+                if inv_r is not None:
+                    c3.number_format = "$#,##0.00"
+                c3.alignment = Alignment(horizontal="right", vertical="center")
+                _ensure_thin_border(c3, side=THIN)
+
+                if show_ren_col:
+                    c4 = ws.cell(cur_r, 4, ren_r)
+                    c4.font = copy(cal_regular)
+                    if ren_r is not None:
+                        c4.number_format = "$#,##0.00"
+                    c4.alignment = Alignment(horizontal="right", vertical="center")
+                    _ensure_thin_border(c4, side=THIN)
+                cur_r += 1
+
+    # ---- Section 5: Renewal Plan Tables (Conditional ONLY when unmatched renewal plans exist) ----
+    unmapped_ren_plans = sorted(p for p in (getattr(F, "renewal_unmapped_plans", None) or set()) if p)
+    if have_valid_renewal and unmapped_ren_plans:
+        cur_r += 1  # Blank unbordered row before Section 5
+        ws.merge_cells(start_row=cur_r, start_column=1, end_row=cur_r, end_column=4)
+        h5 = ws.cell(cur_r, 1, "Renewal Plan Tables")
+        h5.font = sec_font
+        h5.fill = SEC_FILL
+        h5.alignment = Alignment(horizontal="left", vertical="center")
+        ws.row_dimensions[cur_r].height = 20.1
+        _apply_merged_box_border(ws, cur_r, cur_r, 1, 4, side=THIN)
+        cur_r += 1
+
+        for u_idx, upl in enumerate(unmapped_ren_plans):
+            if u_idx > 0:
+                cur_r += 1
+            ws.merge_cells(start_row=cur_r, start_column=1, end_row=cur_r, end_column=3)
+            ut = ws.cell(cur_r, 1, f"{upl} – Renewal Plan – Not Matched to Current Plan")
+            ut.font = copy(cal_bold)
+            ut.fill = TBL_TITLE_FILL
+            ut.alignment = Alignment(horizontal="left", vertical="center")
+            ws.row_dimensions[cur_r].height = 20.1
+            _apply_merged_box_border(ws, cur_r, cur_r, 1, 3, side=THIN)
+            cur_r += 1
+
+            for ci, htxt in enumerate(["Tier Type", "Enrollment Count", "Renewal Rate"], 1):
+                ch = ws.cell(cur_r, ci, htxt)
+                ch.font = copy(cal_bold)
+                ch.fill = COL_HDR_FILL
+                ch.alignment = Alignment(horizontal="center" if ci > 1 else "left", vertical="center")
+                _ensure_thin_border(ch, side=THIN)
+            cur_r += 1
+
+            for t in tier_order:
+                ren_r = _lookup_rate(F.renewal_rates, [upl], t)
+                c1 = ws.cell(cur_r, 1, t)
+                c1.font = copy(cal_regular)
+                c1.alignment = Alignment(horizontal="left", vertical="center")
+                _ensure_thin_border(c1, side=THIN)
+
+                c2 = ws.cell(cur_r, 2, None)  # Section 23.5: blank unless source-supported
+                c2.font = copy(cal_regular)
+                c2.alignment = Alignment(horizontal="center", vertical="center")
+                _ensure_thin_border(c2, side=THIN)
+
+                c3 = ws.cell(cur_r, 3, ren_r)
+                c3.font = copy(cal_regular)
+                if ren_r is not None:
+                    c3.number_format = "$#,##0.00"
+                c3.alignment = Alignment(horizontal="right", vertical="center")
+                _ensure_thin_border(c3, side=THIN)
+                cur_r += 1
+
+    # ---- Section 6: Discrepancy Summary ----
+    cur_r += 1  # Blank unbordered row before Section 6
+    ws.merge_cells(start_row=cur_r, start_column=1, end_row=cur_r, end_column=4)
+    h6 = ws.cell(cur_r, 1, "Discrepancy Summary")
+    h6.font = sec_font
+    h6.fill = SEC_FILL
+    h6.alignment = Alignment(horizontal="left", vertical="center")
+    ws.row_dimensions[cur_r].height = 20.1
+    _apply_merged_box_border(ws, cur_r, cur_r, 1, 4, side=THIN)
+    cur_r += 1
+
+    for ci, htxt in enumerate(["Discrepancy Type", "Employee / Dependent", "Plan / Tier", "Detail"], 1):
+        ch = ws.cell(cur_r, ci, htxt)
+        ch.font = copy(cal_bold)
+        ch.fill = COL_HDR_FILL
+        ch.alignment = Alignment(horizontal="left", vertical="center")
+        _ensure_thin_border(ch, side=THIN)
+    cur_r += 1
+
+    disc_rows = _build_discrepancy_rows(census, res_map, F, prospect, is_marsh=is_marsh)
+    if not disc_rows:
+        ws.merge_cells(start_row=cur_r, start_column=1, end_row=cur_r, end_column=4)
+        c0 = ws.cell(cur_r, 1, "No material discrepancies identified.")
+        c0.font = copy(cal_regular)
+        c0.alignment = Alignment(horizontal="left", vertical="center")
+        _apply_merged_box_border(ws, cur_r, cur_r, 1, 4, side=THIN)
+        cur_r += 1
+    else:
+        for _, dtype, who, pt_s, detail, is_red in disc_rows:
+            row_font = _regular_font(cal_regular, color=C.RED if is_red else "FF000000")
+            vals = (dtype, who, pt_s, detail)
+            for ci, v in enumerate(vals, 1):
+                c = ws.cell(cur_r, ci, v)
+                c.font = copy(row_font)
+                c.alignment = Alignment(horizontal="left", vertical="center", wrap_text=(ci == 4))
+                _ensure_thin_border(c, side=THIN)
+            # Fit row height for wrapped Detail column (max width 60)
+            if detail:
+                lines = sum(max(1, math.ceil(len(part) / 56.0)) for part in str(detail).splitlines())
+                if lines > 1:
+                    ws.row_dimensions[cur_r].height = min(150.0, lines * 15.0 + 4.0)
+            cur_r += 1
+
+    # ---- Summary Sheet layout controls (Section 23) ----
+    # Auto-fit Columns A-D with approved template minimums and D max 60
+    min_widths = (46.0, 30.0, 32.0, 22.0) if is_marsh else (36.0, 24.0, 22.0, 22.0)
+    max_widths = (56.0, 42.0, 42.0, 60.0)
+    for ci, col_l in enumerate(("A", "B", "C", "D")):
+        best = min_widths[ci]
+        for r_i in range(4, cur_r):
+            # Ignore merged A:D headings/titles when measuring individual column widths
+            in_wide_merge = any(
+                rng.min_row <= r_i <= rng.max_row and rng.min_col <= (ci + 1) <= rng.max_col and (rng.max_col - rng.min_col) >= 2
+                for rng in ws.merged_cells.ranges
+            )
+            if in_wide_merge:
+                continue
+            v = ws.cell(r_i, ci + 1).value
+            if v is not None:
+                best = max(best, float(_format_cell_display_len(v, str(ws.cell(r_i, ci + 1).number_format or "")) + 3))
+        ws.column_dimensions[col_l].width = round(min(max_widths[ci], max(min_widths[ci], best)), 1)
+    # Keep Column D at 60 when template pre-set 60 or wrapped text exists
+    ws.column_dimensions["D"].width = max(float(ws.column_dimensions["D"].width or 22.0), 60.0 if disc_rows or lives_estimated else 22.0)
+    ws.column_dimensions["D"].width = min(60.0, float(ws.column_dimensions["D"].width))
+
+    if ws.views.sheetView:
+        ws.views.sheetView[0].showGridLines = False
+    ws.freeze_panes = None
+
+
+# ============================================================ Marsh sheet ===
+def _inspect_marsh_prospect_cells(ws, hdr_row: int) -> dict[str, str]:
+    """Dynamically map Marsh Group Info labels (Rows 1..hdr_row-1) to their writable input cells."""
+    cells = dict(C.MARSH_PROSPECT_CELLS)
+    for r in range(1, min(hdr_row, 12)):
+        for c in (1, 4, 7):
+            val = ws.cell(r, c).value
+            if not val or not isinstance(val, str):
+                continue
+            k = norm_key(val.rstrip(":"))
+            coord = _next_writable_cell_right(ws, r, c)
+            if "datesubmitted" in k:
+                cells["date_submitted"] = coord
+            elif "effectivedate" in k:
+                cells["effective_date"] = coord
+            elif "salesperson" in k:
+                cells["sales_person"] = coord
+            elif "groupname" in k or "companyname" in k:
+                cells["company"] = coord
+            elif "totalemployees" in k:
+                cells["total_employees"] = coord
+            elif "currentcarrier" in k:
+                cells["current_carrier"] = coord
+            elif "hqaddress" in k or k == "address":
+                cells["address"] = coord
+            elif "city" in k and "zip" in k:
+                cells["city_state_zip"] = coord
+            elif "currentpeo" in k:
+                cells["peo_name"] = coord
+            elif "sic" in k or "naics" in k:
+                cells["sic"] = coord
+            elif "salesforce" in k:
+                cells["salesforce_id"] = coord
+            elif "broker" in k or "refer" in k:
+                cells["referral"] = coord
+    return cells
+
+
+def write_marsh_sheet(ws, census: Census, prospect: Prospect, results: dict[int, RowResult]) -> None:
+    """Populate the approved Marsh 'Group Info + Census' worksheet dynamically (A:J census, K:U comparison)."""
+    layout = C.resolve_template_layout(ws.parent, "MARSH") if getattr(ws, "parent", None) is not None else {
+        "header_row": C.MARSH_HEADER_ROW,
+        "hint_row": C.MARSH_HINT_ROW,
+        "first_data_row": C.MARSH_FIRST_DATA_ROW,
+        "census_cols": dict(C.MARSH_COLS),
+        "comp_start_col": C.MARSH_COMPARISON_START_COL,
+        "comp_cols": C.resolve_comparison_columns(ws, C.MARSH_HEADER_ROW, C.MARSH_COMPARISON_HEADERS, C.MARSH_COMPARISON_START_COL),
+    }
+    hdr_row = layout["header_row"]
+    hint_row = layout.get("hint_row")
+    first_data_row = layout["first_data_row"]
+    mc = layout["census_cols"]
+    comp_start = layout["comp_start_col"]
+    comp_cols = layout["comp_cols"]
+    last_col = max(max(mc.values()), max(comp_cols.values()) if comp_cols else comp_start)
+
+    # Canonical included population (Section 16.5: no invoice-only rows in census table)
+    included_people = _canonical_included_people(census)
+    total_ft_emps = sum(1 for p in included_people if p.role == "EE")
+
+    # 1. Group Info header block (resolved dynamically from labels in Rows 4-7)
+    pcells = _inspect_marsh_prospect_cells(ws, hdr_row)
+    c_sub = _write_ws_coord_safe(ws, pcells["date_submitted"], datetime.now().date())
+    c_sub.number_format = "mm/dd/yyyy"
+    if prospect.effective_date:
+        c_eff = _write_ws_coord_safe(ws, pcells["effective_date"], prospect.effective_date)
+        c_eff.number_format = "mm/dd/yyyy"
+    if prospect.sales_person:
+        _write_ws_coord_safe(ws, pcells["sales_person"], prospect.sales_person)
+    if prospect.company:
+        _write_ws_coord_safe(ws, pcells["company"], prospect.company)
+    c_tot = _write_ws_coord_safe(ws, pcells["total_employees"], total_ft_emps)
+    c_tot.number_format = "0"
+    if prospect.current_carrier:
+        _write_ws_coord_safe(ws, pcells["current_carrier"], prospect.current_carrier)
+    if prospect.address:
+        _write_ws_coord_safe(ws, pcells["address"], prospect.address)
+    if prospect.city_state_zip:
+        _write_ws_coord_safe(ws, pcells["city_state_zip"], re.sub(r"\b(\d{5})-\d{4}\b", r"\1", prospect.city_state_zip))
+    if prospect.peo_name:
+        _write_ws_coord_safe(ws, pcells["peo_name"], prospect.peo_name)
+    if prospect.sic:
+        _write_ws_coord_safe(ws, pcells["sic"], prospect.sic)
+    if prospect.salesforce_id:
+        _write_ws_coord_safe(ws, pcells["salesforce_id"], prospect.salesforce_id)
+    if prospect.referral:
+        _write_ws_coord_safe(ws, pcells["referral"], prospect.referral)
+
+    # 2. Verify pre-built comparison headers K12:U12 and leave hint row K13:U13 blank
+    _ensure_comparison_headers(ws, hdr_row, C.MARSH_COMPARISON_HEADERS, comp_cols, comp_start)
+    if hint_row:
+        for col_idx in comp_cols.values():
+            ws.cell(hint_row, col_idx).value = None
+
+    body_src = {col: ws.cell(first_data_row, col) for col in range(1, last_col + 1)}
+    base_font = _regular_font(body_src[mc.get("first", 2)].font)
+
+    # Determine whether a real comparison was performed (vs. Virgin / census-only build per Section 8.7)
+    has_any_comparison = any(
+        (rr is not None and (rr.inv is not None or bool(rr.inv_name) or bool(rr.result and rr.result != "Dependent")))
+        for rr in (results or {}).values()
+    )
+
+    # 3. Populate member rows starting at Row 14
+    row = first_data_row
+    last_data_row = first_data_row - 1
+    wrap_cols = {c_i for k, c_i in comp_cols.items() if k in ("notes", "inv_plan", "result")}
+    if "plan" in mc:
+        wrap_cols.add(mc["plan"])
+
+    for p in included_people:
         r = row
         row += 1
-        for col in range(1, 11):
+        last_data_row = r
+
+        for col in range(1, last_col + 1):
             cell = ws.cell(r, col)
-            if not cell.has_style or cell.border.left.style is None:
-                _copy_style(body_src[col], cell)
-        for col in range(C.MARSH_COMPARISON_START_COL, C.MARSH_COMPARISON_START_COL + len(C.MARSH_COMPARISON_HEADERS)):
-            _copy_style(body_src[10], ws.cell(r, col))
-            ws.cell(r, col).number_format = "General"
-            ws.cell(r, col).alignment = Alignment(wrap_text=True, vertical="center",
-                                                  horizontal="left" if col in (11, 14, 17, 21) else "center")
+            _copy_style(body_src[col], cell, force_regular=True)
+            cell.font = _regular_font(base_font)
+            cell.number_format = "General"
+            is_left = col in (
+                mc.get("first"), mc.get("last"), mc.get("plan"),
+                comp_cols.get("inv_name"), comp_cols.get("result"),
+                comp_cols.get("notes"), comp_cols.get("inv_plan"),
+            )
+            cell.alignment = Alignment(
+                wrap_text=(col in wrap_cols),
+                vertical="center",
+                horizontal="left" if is_left else "center",
+            )
 
-        if p.invoice_only:
-            # Invoice-only discrepancies are never added as confirmed census records:
-            # leave ALL 10 census underwriting columns (A-J) blank and populate only
-            # the comparison columns (K-U, starting with Invoice Employee Name).
-            for blank_c in range(1, 11):
-                ws.cell(r, blank_c).value = None
-        else:
-            ws.cell(r, 1, p.row_no)
-            ws.cell(r, 2, p.first if is_valid_person_name(p.first) else None)
-            ws.cell(r, 3, p.last if is_valid_person_name(p.last) else (p.last or None))
-            ws.cell(r, 4, p.gender or None)
-            if p.dob:
-                ws.cell(r, 5, p.dob).number_format = "mm/dd/yyyy"
-            if p.zip:
-                _z_val, _z_ok = std_zip(p.zip)
-                if _z_ok and _z_val:
-                    z = ws.cell(r, 6, _z_val[:5])
-                    z.number_format = "@"
+        # ---- Census columns A..J ----
+        c_rn = _write_cell_safe(ws, r, mc["row_no"], p.row_no)
+        c_rn.number_format = "0"
+        _write_cell_safe(ws, r, mc["first"], p.first if is_valid_person_name(p.first) else None)
+        _write_cell_safe(ws, r, mc["last"], p.last if is_valid_person_name(p.last) else (p.last or None))
+        _write_cell_safe(ws, r, mc["gender"], p.gender or None)
+        if p.dob:
+            c_dob = _write_cell_safe(ws, r, mc["dob"], p.dob)
+            c_dob.number_format = "mm/dd/yyyy"
+        if p.zip:
+            z_val, z_ok = std_zip(p.zip)
+            if z_ok and z_val:
+                c_zip = _write_cell_safe(ws, r, mc["zip"], z_val[:5])
+                c_zip.number_format = "@"
 
-            # Member Type: EE/SP/CH/DP
-            rel = p.role
-            if rel == "EE":
-                m_type = "EE"
-            elif rel == "SP":
-                m_type = "SP"
-            elif rel == "DP":
-                m_type = "DP"
-            else:
-                m_type = "CH"
-            ws.cell(r, 7, m_type)
+        m_type = "EE" if p.role == "EE" else ("SP" if p.role == "SP" else ("DP" if p.role == "DP" else "CH"))
+        _write_cell_safe(ws, r, mc["relationship"], m_type)
 
-        # Medical Coverage, Cobra, Plan, Comparison & Notes: ONLY for Employee rows (p.role == "EE")
-        # Dependents only have demographic information (Cols 1-7).
         if p.role == "EE":
-            if not p.invoice_only:
-                # Medical Coverage: EE/ES/EC/EF/WO/WP/OC/RC/NE (FAM -> EF)
-                cov = (p.coverage or "").strip().upper()
-                if cov in ("FAM", "FAMILY"):
-                    cov = "EF"
-                ws.cell(r, 8, cov or None)
-                ws.cell(r, 9, p.cobra or ("N" if cov in ("WO", "WP") else "N"))
+            cov = _normalize_marsh_coverage(p.coverage)
+            _write_cell_safe(ws, r, mc["coverage"], cov or None)
+            ee_cobra = (p.cobra or "N").strip().upper()
+            _write_cell_safe(ws, r, mc["cobra"], "Y" if ee_cobra == "Y" else "N")
 
-                plan = p.plan
-                if plan:
-                    plan = re.sub(r"\s+copy\b", "", plan, flags=re.I).strip()
-                plan = plan if cov not in ("WO", "WP") else None
-                if plan and plan.upper() in ("NA", "N/A", "NONE", "WAIVED", "NOT ELIGIBLE"):
-                    plan = None
-                ws.cell(r, 10, plan)
-
-            # Comparison columns
             rr = results.get(id(p))
+            used_mup = bool(rr and rr.used_most_used_plan)
+            _is_non_enr_or_blank = (not cov) or (cov in _NON_ENROLLED_CODES)
+            _raw_p_plan = _clean_plan_text(p.plan)
+            if _raw_p_plan and is_non_enrollment_plan_text(_raw_p_plan):
+                _raw_p_plan = None
+            plan = _raw_p_plan if not _is_non_enr_or_blank else (_raw_p_plan if cov == "WP" else None)
+            if used_mup and not _is_non_enr_or_blank:
+                mup_plan = _clean_plan_text(rr.plan) or plan
+                c_pl = _write_cell_safe(ws, r, mc["plan"], mup_plan)
+                c_pl.number_format = "General"
+                if mup_plan:
+                    c_pl.font = _regular_font(base_font, color=C.RED)
+            else:
+                c_pl = _write_cell_safe(ws, r, mc["plan"], plan)
+                c_pl.number_format = "General"
+
+            # ---- Comparison columns K..U (dynamically mapped by header name) ----
             notes = list(p.notes)
             if rr:
-                notes = notes + rr.notes
-                base = C.MARSH_COMPARISON_START_COL  # Col K (11)
-                ws.cell(r, base, rr.inv_name or None)
-                m_val = None
-                if rr.match_pct is not None:
-                    m_val = 1 if rr.match_pct >= 100 else (round(rr.match_pct / 100.0, 2) if rr.match_pct > 1 else rr.match_pct)
-                m = ws.cell(r, base + 1, m_val)
-                m.number_format = "0%"
-                if m_val == 1:
-                    m.font = Font(name=base_font.name, sz=base_font.sz, bold=True, color=C.GREEN)
-                elif m_val is not None and m_val >= 0.8:
-                    m.font = Font(name=base_font.name, sz=base_font.sz, bold=True, color=C.ORANGE)
-                elif m_val is not None:
-                    m.font = Font(name=base_font.name, sz=base_font.sz, bold=True, color=C.RED)
-
-                ws.cell(r, base + 2, rr.group_no or (rr.inv.group_no if rr.inv else None))
-                ws.cell(r, base + 3, rr.plan or None)
-                inv_tier = rr.tier or (rr.inv.tier if rr.inv else None)
-                if inv_tier in ("FAM", "FAMILY"):
-                    inv_tier = "EF"
-                ws.cell(r, base + 4, inv_tier or None)
-                ws.cell(r, base + 5, rr.status or None)
-                ws.cell(r, base + 6, rr.plan_enrolled or rr.plan or None)
-                if rr.inv_premium is not None:
-                    ws.cell(r, base + 7, rr.inv_premium).number_format = '$#,##0.00'
-                if rr.renewal_premium is not None:
-                    ws.cell(r, base + 8, rr.renewal_premium).number_format = '$#,##0.00'
-                res = ws.cell(r, base + 9, rr.result or None)
-                if rr.result == "Match":
-                    res.font = Font(name=base_font.name, sz=base_font.sz, bold=True, color=C.GREEN)
-                elif rr.result in ("Eligibility Conflict", "Missing From Census", "Review - Name Mismatch") or rr.result_red:
-                    res.font = Font(name=base_font.name, sz=base_font.sz, bold=True, color=C.RED)
-                sub_id_val = (rr.inv.sub_id if rr.inv and rr.inv.sub_id else None)
-                ws.cell(r, base + 11, sub_id_val)
-            _set_notes(ws.cell(r, C.MARSH_COMPARISON_START_COL + 10), notes, base_font)
+                notes = notes + list(rr.notes)
+                has_actual_inv = (rr.inv is not None) and (not used_mup)
+                if "inv_name" in comp_cols:
+                    _write_cell_safe(ws, r, comp_cols["inv_name"], rr.inv_name or None)
+                if "match_pct" in comp_cols:
+                    m_val = _normalize_match_pct(rr.match_pct)
+                    m_cell = _write_cell_safe(ws, r, comp_cols["match_pct"], m_val)
+                    m_cell.number_format = "0%"
+                    if m_val == 1.0:
+                        m_cell.font = _regular_font(base_font, color=C.GREEN)
+                    elif m_val is not None and m_val >= 0.8:
+                        m_cell.font = _regular_font(base_font, color=C.ORANGE)
+                    elif m_val is not None:
+                        m_cell.font = _regular_font(base_font, color=C.RED)
+                if "inv_tier" in comp_cols:
+                    inv_t = _normalize_marsh_coverage(rr.tier or (rr.inv.tier if rr.inv else None)) if has_actual_inv else None
+                    _write_cell_safe(ws, r, comp_cols["inv_tier"], inv_t or None)
+                if "inv_status" in comp_cols:
+                    _write_cell_safe(ws, r, comp_cols["inv_status"], (rr.status or None) if has_actual_inv else None)
+                if "result" in comp_cols:
+                    res_cell = _write_cell_safe(ws, r, comp_cols["result"], rr.result or None)
+                    if rr.result == "Match":
+                        res_cell.font = _regular_font(base_font, color=C.GREEN)
+                    elif rr.result in ("Eligibility Conflict", "Missing From Census", "Review - Name Mismatch", "Invoice Employee Not Found In Census") or rr.result_red:
+                        res_cell.font = _regular_font(base_font, color=C.RED)
+                if "inv_plan" in comp_cols:
+                    # Section 8.6 / 16.2A: Column Q is invoice-side plan ONLY (never Most Used Plan)
+                    inv_plan_val = (
+                        (rr.inv.raw_plan or rr.inv.plan or rr.plan)
+                        if (has_actual_inv and rr.inv is not None)
+                        else (rr.plan if (not used_mup and rr.inv_name and rr.plan) else None)
+                    )
+                    _write_cell_safe(ws, r, comp_cols["inv_plan"], inv_plan_val or None)
+                if "inv_premium" in comp_cols:
+                    # Section 8.6 / 8.7: Column R is actual invoice premium ONLY
+                    inv_prem_val = rr.inv_premium if (not used_mup and rr.inv_premium is not None) else None
+                    if inv_prem_val is not None:
+                        rp = _write_cell_safe(ws, r, comp_cols["inv_premium"], inv_prem_val)
+                        rp.number_format = "$#,##0.00"
+                        rp.alignment = Alignment(vertical="center", horizontal="right")
+                if "renewal_premium" in comp_cols and rr.renewal_premium is not None:
+                    sp = _write_cell_safe(ws, r, comp_cols["renewal_premium"], rr.renewal_premium)
+                    sp.number_format = "$#,##0.00"
+                    sp.alignment = Alignment(vertical="center", horizontal="right")
+                if "census_premium" in comp_cols:
+                    # Section 8.7: Column T = census monthly premium (including Most Used Plan); blank if Virgin/no comparison
+                    if has_any_comparison and not _is_non_enr_or_blank:
+                        c_prem_val = rr.inv_premium if (used_mup and rr.inv_premium is not None) else p.premium
+                        if c_prem_val is not None:
+                            tp = _write_cell_safe(ws, r, comp_cols["census_premium"], c_prem_val)
+                            tp.number_format = "$#,##0.00"
+                            tp.alignment = Alignment(vertical="center", horizontal="right")
+                            if used_mup:
+                                tp.font = _regular_font(base_font, color=C.RED)
+                if "sub_id" in comp_cols:
+                    sub_id_val = str(rr.inv.sub_id).strip() if (has_actual_inv and rr.inv and rr.inv.sub_id) else None
+                    if sub_id_val:
+                        sc = _write_cell_safe(ws, r, comp_cols["sub_id"], sub_id_val)
+                        sc.number_format = "@"
+            if "notes" in comp_cols:
+                _set_notes(ws.cell(r, comp_cols["notes"]), notes, base_font)
         else:
-            # Dependent row in Marsh: carry subscriber's Medical Coverage, Cobra, and Medical Plan Name
-            # in Columns H-J (Marsh has no Dep-of row link column); keep comparison columns blank except 'Dependent'.
+            # Dependent row: carry subscriber's validated Medical Coverage, COBRA, and Medical Plan Name in H-J
             sub_emp = getattr(p, "employee", None)
-            dep_cov = (p.coverage or (sub_emp.coverage if sub_emp else "") or "").strip().upper()
-            if dep_cov in ("FAM", "FAMILY"):
-                dep_cov = "EF"
-            dep_cobra = (p.cobra or (sub_emp.cobra if sub_emp else "") or "N") if dep_cov else None
-            dep_plan = (p.plan or (sub_emp.plan if sub_emp else "") or "").strip()
-            if dep_plan:
-                dep_plan = re.sub(r"\s+copy\b", "", dep_plan, flags=re.I).strip()
-            if dep_cov in ("WO", "WP", "NE", "RC") or dep_plan.upper() in ("", "NA", "N/A", "NONE", "WAIVED", "NOT ELIGIBLE"):
-                dep_plan = None
-            ws.cell(r, 8, dep_cov or None)
-            ws.cell(r, 9, dep_cobra)
-            ws.cell(r, 10, dep_plan)
-            for col_idx in range(C.MARSH_COMPARISON_START_COL, C.MARSH_COMPARISON_START_COL + len(C.MARSH_COMPARISON_HEADERS)):
-                ws.cell(r, col_idx).value = None
-            res = ws.cell(r, C.MARSH_COMPARISON_START_COL + 9, "Dependent")       # Col T (20): Comparison Result
-            res.font = Font(name=base_font.name, sz=base_font.sz)
+            dep_cov = _normalize_marsh_coverage(
+                resolve_dependent_display_coverage(p.coverage, sub_emp.coverage if sub_emp else "")
+            )
+            dep_cobra = (p.cobra or (sub_emp.cobra if sub_emp else "") or "N").strip().upper()
+            dep_plan = _clean_plan_text(p.plan or (sub_emp.plan if sub_emp else "")) if (dep_cov and dep_cov not in _NON_ENROLLED_CODES) else None
+            _write_cell_safe(ws, r, mc["coverage"], dep_cov or None)
+            _write_cell_safe(ws, r, mc["cobra"], "Y" if dep_cobra == "Y" else "N")
+            c_dpl = _write_cell_safe(ws, r, mc["plan"], dep_plan)
+            c_dpl.number_format = "General"
+            for col_idx in comp_cols.values():
+                _write_cell_safe(ws, r, col_idx, None)
+            if "result" in comp_cols:
+                res_cell = _write_cell_safe(ws, r, comp_cols["result"], "Dependent")
+                res_cell.font = _regular_font(base_font)
 
-    # Clear pre-populated row numbers in unused rows
-    for r in range(row, 520):
-        if ws.cell(r, 1).value is not None:
-            ws.cell(r, 1).value = None
+    # Clear any pre-populated unused row numbers in Col A below populated rows
+    for r in range(row, max(ws.max_row + 1, C.MARSH_LAST_TEMPLATE_ROW + 1)):
+        if ws.cell(r, mc["row_no"]).value is not None:
+            ws.cell(r, mc["row_no"]).value = None
+
+    # Extend data validations if populated rows exceeded template's Row 491
+    if last_data_row > C.MARSH_LAST_TEMPLATE_ROW and ws.data_validations:
+        for dv in ws.data_validations.dataValidation:
+            sq = str(dv.sqref)
+            if "491" in sq:
+                dv.sqref = sq.replace("491", str(last_data_row))
+
+    # Full thin borders on A12:U(last_data_row) including Row 13 hint row, zero bold data cells, auto-fit
+    border_end = max(last_data_row, hint_row or hdr_row)
+    _apply_range_borders(ws, hdr_row, border_end, 1, last_col, side=THIN)
+    if last_data_row >= first_data_row:
+        for rr_i in range(first_data_row, last_data_row + 1):
+            for cc_i in range(1, last_col + 1):
+                _clear_bold_on_cell(ws.cell(rr_i, cc_i))
+        _autofit_table_columns(
+            ws, 1, last_col, hdr_row, first_data_row, last_data_row,
+            min_width=8.0, max_width=50.0, wrap_cols=wrap_cols, preserve_header_widths=False,
+        )
+
+    if ws.views.sheetView:
+        ws.views.sheetView[0].showGridLines = False
+    ws.freeze_panes = None
 
 
+# ============================================================ SBU sheets ====
 def write_sbu_sheets(wb, census: Census, prospect: Prospect) -> None:
-    ws_census = wb["Census"]
-    body_src = {col: ws_census.cell(C.SBU_FIRST_DATA_ROW, col) for col in range(1, 14)}
-    row = C.SBU_FIRST_DATA_ROW
+    """Populate approved SBU 'Census' and 'Company Info' sheets dynamically from finalized census.
 
-    for p in census.people:
-        if p.is_duplicate or getattr(p, "invoice_only", False) or getattr(p, "disposition", "").startswith("EXCLUDE_"):
-            continue
+    Follows Section 24.1 exactly:
+    - Row 3 headers & Row 4 hint text preserved unchanged; freeze pane kept at A5.
+    - Biological Sex (Col E): 'M' or 'F' (matching template dropdown).
+    - Waived (Col G): 'Y' ONLY for WO / explicit waived medical on employee rows;
+      'N' for active and non-waived statuses (WP, NE, RC); blank on dependent rows.
+    - SSN (Col I): always blank.
+    - Zero bold data cells; thin borders A3:M(last_data_row); no comparison or Summary sheet.
+    """
+    layout = C.resolve_template_layout(wb, "SBU")
+    ws_census = wb[layout["census_sheet"]]
+    hdr_row = layout["header_row"]
+    hint_row = layout.get("hint_row")
+    first_data_row = layout["first_data_row"]
+    sc = layout["census_cols"]
+    last_col = layout["last_col"]
+
+    included_people = _canonical_included_people(census)
+    total_ft_emps = sum(1 for p in included_people if p.role == "EE")
+
+    body_src = {col: ws_census.cell(first_data_row, col) for col in range(1, last_col + 1)}
+    base_font = _regular_font(body_src[sc.get("first", 1)].font)
+
+    row = first_data_row
+    last_data_row = first_data_row - 1
+
+    for p in included_people:
         r = row
         row += 1
-        for col in range(1, 14):
-            cell = ws_census.cell(r, col)
-            if not cell.has_style or cell.border.left.style is None:
-                _copy_style(body_src[col], cell)
+        last_data_row = r
 
-        ws_census.cell(r, 1, p.first if is_valid_person_name(p.first) else None)
-        ws_census.cell(r, 2, p.last if is_valid_person_name(p.last) else (p.last or None))
+        for col in range(1, last_col + 1):
+            cell = ws_census.cell(r, col)
+            _copy_style(body_src[col], cell, force_regular=True)
+            cell.font = _regular_font(base_font)
+            cell.number_format = "General"
+            is_left = col in (sc.get("first"), sc.get("last"), sc.get("email"), sc.get("phone"))
+            cell.alignment = Alignment(vertical="center", horizontal="left" if is_left else "center")
+
+        _write_cell_safe(ws_census, r, sc["first"], p.first if is_valid_person_name(p.first) else None)
+        _write_cell_safe(ws_census, r, sc["last"], p.last if is_valid_person_name(p.last) else (p.last or None))
 
         # Type: Employee, Spouse, Partner, Child
         if p.role == "EE":
@@ -915,44 +1789,92 @@ def write_sbu_sheets(wb, census: Census, prospect: Prospect) -> None:
             t_val = "Partner"
         else:
             t_val = "Child"
-        ws_census.cell(r, 3, t_val)
+        _write_cell_safe(ws_census, r, sc["type"], t_val)
 
         if p.dob:
-            ws_census.cell(r, 4, p.dob).number_format = "mm/dd/yyyy"
+            c_dob = _write_cell_safe(ws_census, r, sc["dob"], p.dob)
+            c_dob.number_format = "mm/dd/yyyy"
 
-        # Biological Sex: Male / Female (per SBU template Row 4 instruction)
+        # Biological Sex: M or F (Section 24.1 & template dropdown "M, F")
         g_norm = (p.gender or "").strip().upper()
-        sex_disp = "Male" if g_norm == "M" else ("Female" if g_norm == "F" else (p.gender or None))
-        ws_census.cell(r, 5, sex_disp)
+        sex_code = "M" if g_norm.startswith("M") else ("F" if g_norm.startswith("F") else None)
+        _write_cell_safe(ws_census, r, sc["gender"], sex_code)
 
-        # Home Zip Code
+        # Home Zip Code (5-digit text preserving leading zeros)
         if p.zip:
-            _z_val, _z_ok = std_zip(p.zip)
-            if _z_ok and _z_val:
-                z = ws_census.cell(r, 6, _z_val[:5])
-                z.number_format = "@"
+            z_val, z_ok = std_zip(p.zip)
+            if z_ok and z_val:
+                c_zip = _write_cell_safe(ws_census, r, sc["zip"], z_val[:5])
+                c_zip.number_format = "@"
 
-        # Waived: Y / N for employees only (blank for dependents per SBU template; WP is waiting period, not waived)
+        # SBU Waived Column Population Rule (Section 24.1 + Section 21):
+        # Employee rows only: Y ONLY for confirmed WO / explicit waived-medical; N for active, WP, NE, RC, or blank; blank for dependents.
         if p.role == "EE":
-            is_w = p.coverage in ("WO", "RC", "NE") or "waiv" in (p.cov_raw or "").lower()
-            ws_census.cell(r, 7, "Y" if is_w else "N")
+            _write_cell_safe(ws_census, r, sc["waived"], "Y" if is_sbu_waived(p) else "N")
         else:
-            ws_census.cell(r, 7).value = None
+            _write_cell_safe(ws_census, r, sc["waived"], None)
 
-        if p.hire_date:
-            ws_census.cell(r, 12, p.hire_date).number_format = "mm/dd/yyyy"
-        if getattr(p, "salary", ""):
-            ws_census.cell(r, 13, p.salary)
+        # Tobacco Use (employee row only when explicitly supported)
+        if "tobacco" in sc:
+            tob_raw = _person_extra_field(p, "tobacco", "smoker", "tobacco_use") if p.role == "EE" else None
+            tob_val = None
+            if tob_raw is not None:
+                tl = str(tob_raw).strip().upper()
+                if tl in ("Y", "YES", "TRUE", "1"):
+                    tob_val = "Y"
+                elif tl in ("N", "NO", "FALSE", "0"):
+                    tob_val = "N"
+            _write_cell_safe(ws_census, r, sc["tobacco"], tob_val)
 
-    # Company Info sheet - map supported prospect values onto the template's existing label cells
-    if "Company Info" in wb.sheetnames:
-        ws_co = wb["Company Info"]
-        values = _company_info_values(prospect, census)
+        # SSN: ALWAYS blank (Section 24.1)
+        if "ssn" in sc:
+            _write_cell_safe(ws_census, r, sc["ssn"], None)
+
+        # Email, Phone, Hire Date, Salary: employee rows only when supported
+        if p.role == "EE":
+            if "email" in sc:
+                em = _person_extra_field(p, "email", "employee_email", "work_email")
+                _write_cell_safe(ws_census, r, sc["email"], str(em).strip() if em else None)
+            if "phone" in sc:
+                ph = _person_extra_field(p, "phone", "phone_number", "mobile")
+                _write_cell_safe(ws_census, r, sc["phone"], str(ph).strip() if ph else None)
+            if "hire_date" in sc and p.hire_date:
+                c_hd = _write_cell_safe(ws_census, r, sc["hire_date"], p.hire_date)
+                c_hd.number_format = "mm/dd/yyyy"
+            if "salary" in sc and getattr(p, "salary", ""):
+                _write_cell_safe(ws_census, r, sc["salary"], p.salary)
+        else:
+            for opt_k in ("email", "phone", "hire_date", "salary"):
+                if opt_k in sc:
+                    _write_cell_safe(ws_census, r, sc[opt_k], None)
+
+    # Borders across A3:M(last_data_row) including Row 4 hint row, zero bold data cells, auto-fit, preserve A5 freeze pane
+    border_end = max(last_data_row, hint_row or hdr_row)
+    _apply_range_borders(ws_census, hdr_row, border_end, 1, last_col, side=THIN)
+    if last_data_row >= first_data_row:
+        for rr_i in range(first_data_row, last_data_row + 1):
+            for cc_i in range(1, last_col + 1):
+                _clear_bold_on_cell(ws_census.cell(rr_i, cc_i))
+        _autofit_table_columns(
+            ws_census, 1, last_col, hdr_row, first_data_row, last_data_row,
+            min_width=8.0, max_width=50.0, wrap_cols=set(), preserve_header_widths=False,
+        )
+    ws_census.freeze_panes = C.SBU_FREEZE_PANE
+
+    # Company Info sheet - dynamically map labels in Col A to Col B values
+    co_sheet_name = layout.get("company_sheet") or C.SBU_COMPANY_SHEET
+    if co_sheet_name and co_sheet_name in wb.sheetnames:
+        ws_co = wb[co_sheet_name]
+        values = _company_info_values(prospect, total_ft_emps)
         _fill_labeled_fields(ws_co, values)
 
 
-def _company_info_values(prospect: Prospect, census: Census) -> dict:
-    """Dynamic label -> value map for the Company Info sheet (labels matched, not cell refs)."""
+def _company_info_values(prospect: Prospect, total_ft_emps: int) -> dict[str, Any]:
+    """Dynamic label -> value map for the SBU Company Info sheet (labels matched, not cell refs).
+
+    Number of Full Time Employees always equals Marsh Summary Sheet Total Employees (Section 24.1).
+    """
+    csz = re.sub(r"\b(\d{5})-\d{4}\b", r"\1", (prospect.city_state_zip or "").strip())
     return {
         "legalcompanyname": prospect.company,
         "dbaifapplicable": prospect.dba,
@@ -961,44 +1883,52 @@ def _company_info_values(prospect: Prospect, census: Census) -> dict:
         "ein": prospect.ein,
         "siccode": prospect.sic,
         "maincompanyaddress": prospect.address,
-        "citystatezip": prospect.city_state_zip,
+        "citystatezip": csz,
         "address": prospect.address,
         "contactname": prospect.contact_name,
         "contactemail": prospect.contact_email,
         "contactphone": prospect.contact_phone,
-        "desiredeffectivedate": prospect.effective_date.strftime("%m/%d/%Y") if prospect.effective_date else "",
-        "numberoffulltimeemployees": (prospect.ft_employees if prospect.ft_employees else
-                                      len([p for p in census.employees if not getattr(p, "invoice_only", False)])),
+        "desiredeffectivedate": prospect.effective_date if prospect.effective_date else "",
+        "numberoffulltimeemployees": total_ft_emps if total_ft_emps > 0 else prospect.ft_employees,
     }
 
 
 def _fill_labeled_fields(ws, values: dict) -> None:
     """Populate column B of a label sheet by matching the normalized label text in column A.
-    Preserves template structure/formatting and leaves genuinely unsupported fields blank."""
-    from utils import norm_key
+    Preserves template structure/formatting, clears bold on values, and leaves unsupported fields blank."""
     for row in range(1, ws.max_row + 1):
         label = ws.cell(row, 1).value
         if label is None:
             continue
         key = norm_key(str(label).rstrip(":"))
         if key in values and values[key] not in (None, ""):
-            ws.cell(row, 2).value = values[key]
+            c = ws.cell(row, 2)
+            c.value = values[key]
+            _clear_bold_on_cell(c)
+            if key == "desiredeffectivedate" and hasattr(values[key], "strftime"):
+                c.number_format = "mm/dd/yyyy"
+            elif key == "numberoffulltimeemployees" and isinstance(values[key], int):
+                c.number_format = "0"
 
 
+# ============================================================ Save helpers ===
 def save_rapt_workbook(template: Path, out: Path, census, prospect, results, F, audit, tracer=None):
     wb = openpyxl.load_workbook(template)
-    write_census_sheet(wb.active, census, prospect, results, tracer=tracer)
-    write_summary_sheet(wb, census, prospect, F, audit, results=results)
+    ws = wb[C.RAPT_CENSUS_SHEET] if C.RAPT_CENSUS_SHEET in wb.sheetnames else wb.active
+    write_census_sheet(ws, census, prospect, results, tracer=tracer)
+    write_summary_sheet(wb, census, prospect, F, audit, results=results, template_label="Florida Blue / RAPT")
     wb.save(out)
+    wb.close()
     return out
 
 
 def save_marsh_workbook(template: Path, out: Path, census, prospect, results, F, audit, tracer=None):
     wb = openpyxl.load_workbook(template)
-    ws = wb["Group Info + Census"] if "Group Info + Census" in wb.sheetnames else wb.active
+    ws = wb[C.MARSH_CENSUS_SHEET] if C.MARSH_CENSUS_SHEET in wb.sheetnames else wb.active
     write_marsh_sheet(ws, census, prospect, results)
     write_summary_sheet(wb, census, prospect, F, audit, results=results, template_label="Cigna / Marsh")
     wb.save(out)
+    wb.close()
     return out
 
 
@@ -1006,6 +1936,7 @@ def save_sbu_workbook(template: Path, out: Path, census, prospect):
     wb = openpyxl.load_workbook(template)
     write_sbu_sheets(wb, census, prospect)
     wb.save(out)
+    wb.close()
     return out
 
 
@@ -1013,6 +1944,4 @@ def save_workbook(template: Path, out: Path, census, prospect, results, F, audit
     t_name = str(template).lower()
     if carrier == C.CARRIER_CIGNA or "marsh" in t_name:
         return save_marsh_workbook(template, out, census, prospect, results, F, audit, tracer=tracer)
-    else:
-        return save_rapt_workbook(template, out, census, prospect, results, F, audit, tracer=tracer)
-
+    return save_rapt_workbook(template, out, census, prospect, results, F, audit, tracer=tracer)

@@ -66,7 +66,7 @@ FIELD_ALIASES: dict[str, list[str]] = {
                  "medicalcoverage", "healthcoveragelevel", "healthcoverage", "healthcoveragetier",
                  "medicalelection", "medicalelectioneees", "medicalelectioneeesec",
                  "coveragedetails", "coverageelection", "electedcoverage", "coveragedescription",
-                 "tierdescription", "medicalcoveragedetails", "benefitcoverage", "benefitcoveragetier", "coveragename",
+                 "tierdescription", "medicalcoveragedetails", "benefitcoverage", "benefitcoveragedescr", "benefitcoveragetier", "coveragename",
                  "medical1coveragelevel", "medicalcoveragetier", "medical1coveragetier", "medical1tier", "medical1election",
                  "medicalcoveragelevel", "currentanticipatedhealthcoveragelevel", "anticipatedhealthcoveragelevel",
                  "currenthealthcoveragelevel", "currentanticipatedcoveragelevel", "currentenrollmenttier",
@@ -79,6 +79,7 @@ FIELD_ALIASES: dict[str, list[str]] = {
               "cobraorstatecontinuation"],
     "plan": ["plan", "planname", "medicalplan", "plancode", "planelected", "medicalplanname", "product",
              "productname", "planenrolled", "currentplan", "planoption", "medicalplancode", "plandescription",
+             "plandescrlong", "plandescr", "plandesc", "planlongdescr", "planlongdescription",
              "currentmedicalplan", "enrolledplan", "medicalplanoption", "healthplan", "healthcare", "healthcareplan",
              "planadminname", "adminplanname", "planadministrator", "medicalplandescription", "medicalplandesc",
              "carrierplandescription", "carrierplandesc", "carrierplanname", "carrierplan", "carrierandplan",
@@ -104,7 +105,7 @@ FIELD_ALIASES: dict[str, list[str]] = {
     "er_cost": ["employercost", "ercost", "employercostamount", "companycost", "employercontribution",
                 "ercontribution", "companycontribution", "ercontrib", "employercontributionamount",
                 "medical1employercost", "medical1ercost"],
-    "premium": ["premium", "monthlypremium", "totalpremium", "amount", "charge", "billedamount",
+    "premium": ["premium", "monthlypremium", "totalpremium", "amount", "charge", "billedamount", "amountbilled",
                 "currentpremium", "rate", "monthlytotalpremium", "totalcharge", "billedpremium",
                 "currentcharge", "totalamount", "currentamountdue", "monthlycost", "premiumamount",
                 "totalrate", "monthlyrate", "totalmonthlyrate", "premiumrate", "totalpremiumrate", "fullrate",
@@ -117,7 +118,7 @@ FIELD_ALIASES: dict[str, list[str]] = {
                "subscriberssn", "employeessn",
                "eessn", "subscribernumber", "employeenumber", "empno", "idnumber", "ssn4", "last4ssn",
                "householdid", "hhid", "familyid", "taxid", "employeetaxid", "positionid"],
-    "hire_date": ["hiredate", "dateofhire", "doh", "startdate", "originalhiredate",
+    "hire_date": ["hiredate", "dateofhire", "doh", "startdate", "originalhiredate", "orighiredate",
                   "insperityhiredate", "clienthiredate", "companyhiredate", "employmenthiredate", "peohiredate"],
     "eligibility_class": ["benefiteligibilityclass", "eligibilityclass", "benefiteligibility",
                           "eligibilitygroup", "benefiteligroup", "medicaleligibilitygroup",
@@ -316,6 +317,17 @@ def detect_header(
                     ):
                         cols["plan"] = idx
                 elif canon == "premium":
+                    # Section 19 deterministic guard: never map a salary/compensation column
+                    # (e.g. 'Monthly Rate' beside 'Hourly Rate'/'Annual Rate') as medical premium.
+                    from rules.s19_premiums import is_salary_rate_column
+                    _prem_samples = [
+                        df.iloc[r_i, idx]
+                        for r_i in range(best_i + 1, min(len(df), best_i + 25))
+                        if idx < df.shape[1] and not pd.isna(df.iloc[r_i, idx])
+                    ]
+                    if is_salary_rate_column(idx, labels, _prem_samples):
+                        cols.setdefault("salary", idx)
+                        break
                     # On multi-benefit invoices with separate Employee Medical / Total Medical / Dental / Vision / Total Premium
                     # columns, ALWAYS prefer an explicit Medical-total column over combined all-benefits Total Premium or EE-only Medical.
                     prev_k = norm_key(str(labels[cols["premium"]]))
@@ -373,6 +385,28 @@ def detect_header(
         if sample_vals and tier_hits >= max(1, len(sample_vals) // 2):
             cols["coverage"] = c_pt
             cols.pop("plan_type", None)
+
+    # Section 19 guard: also reject salary rate columns if it was the first 'premium' column mapped.
+    if "premium" in cols:
+        from rules.s19_premiums import is_salary_rate_column
+        _pidx = cols["premium"]
+        _psamples = [
+            df.iloc[r_i, _pidx]
+            for r_i in range(best_i + 1, min(len(df), best_i + 25))
+            if _pidx < df.shape[1] and not pd.isna(df.iloc[r_i, _pidx])
+        ]
+        if is_salary_rate_column(_pidx, labels, _psamples):
+            cols.setdefault("salary", _pidx)
+            cols.pop("premium", None)
+
+    # Section 20 guard: when both a coded plan column (e.g. 'Plan Name'='0033LC') and a descriptive
+    # plan column ('Plan Descr Long'='BS-CA PPO 1000 S NTL') exist, ALWAYS prefer the descriptive column.
+    if best_i + 1 < len(df):
+        from rules.s20_plan_resolution import pick_descriptive_plan_column
+        _sample_rows_plan = df.iloc[best_i + 1 : min(len(df), best_i + 50)].values.tolist()
+        _desc_plan_idx = pick_descriptive_plan_column(labels, _sample_rows_plan)
+        if _desc_plan_idx is not None:
+            cols["plan"] = _desc_plan_idx
 
     if bp_valid:
         n_cols = df.shape[1]
@@ -517,7 +551,8 @@ def _looks_like_roster(doc: RawDoc) -> bool:
         h = detect_header(t.df)
         if not h or "dob" not in h.columns or not ({"first_name", "full_name"} & set(h.columns)):
             continue
-        if "premium" in h.columns:
+        from rules.s19_premiums import find_contribution_deduction_columns
+        if "premium" in h.columns or find_contribution_deduction_columns(h.labels):
             continue
         try:
             rows = body(t.df, h)

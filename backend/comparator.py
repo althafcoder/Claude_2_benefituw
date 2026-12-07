@@ -61,8 +61,9 @@ def _is_active_on_invoice(r: InvoiceRecord) -> bool:
 
 # ---------------------------------------------------------------- matching --
 def match_employees(emps: list[Person], invs: list[InvoiceRecord]) -> dict[int, tuple[int, float]]:
-    inv_tok = [name_tokens(r.first, r.last) for r in invs]
-    emp_tok = [name_tokens(e.first, e.last) for e in emps]
+    from rules.s16_census_vs_invoice import strip_name_suffix_tokens
+    inv_tok = [strip_name_suffix_tokens(name_tokens(r.first, r.last)) for r in invs]
+    emp_tok = [strip_name_suffix_tokens(name_tokens(e.first, e.last)) for e in emps]
     used: set[int] = set()
     res: dict[int, tuple[int, float]] = {}
 
@@ -96,6 +97,28 @@ def match_employees(emps: list[Person], invs: list[InvoiceRecord]) -> dict[int, 
                 res[i] = (cands[0], 1.0)
                 used.add(cands[0])
                 break
+
+    # pass 2-subset - all suffix-stripped census name tokens appear in an unmatched invoice name
+    # differing by at most 1 extra middle-name token (handles comma-less "LAST JR FIRST MIDDLE"
+    # carrier formats like "WORDEN JR RAYMOND RUSSELL" vs "Raymond Worden Jr").
+    for i, e in enumerate(emps):
+        if i in res or len(emp_tok[i]) < 2:
+            continue
+        et_set = set(emp_tok[i])
+        sub_cands = [
+            j for j, it in enumerate(inv_tok)
+            if j not in used and len(it) >= len(et_set) and len(it) <= len(et_set) + 1 and et_set.issubset(set(it))
+        ]
+        if len(sub_cands) == 1:
+            # Ensure no other unmatched census employee also matches this invoice candidate
+            j_hit = sub_cands[0]
+            competing = [
+                k for k in range(len(emps))
+                if k != i and k not in res and len(emp_tok[k]) >= 2 and set(emp_tok[k]).issubset(set(inv_tok[j_hit]))
+            ]
+            if not competing:
+                res[i] = (j_hit, 1.0)
+                used.add(j_hit)
 
     # pass 2a - primary first-name token + last-name match when one side includes a middle name
     for i, e in enumerate(emps):
@@ -459,10 +482,25 @@ def run_comparison(census: Census, invs: list[InvoiceRecord], renewal: Optional[
                     e.plan = inv.plan
                 if e.premium is None and inv.premium is not None:
                     e.premium = inv.premium
+                if e.hire_date is None and getattr(inv, "hire_date", None) is not None:
+                    e.hire_date = inv.hire_date
 
                 eff_inv_tier = inv.tier
                 if not eff_inv_tier and getattr(inv, "dep_medical_premium", 0.0) > 0.0 and cov in ("ES", "EC", "FAM"):
                     eff_inv_tier = cov
+                # Section 16 & 19 deterministic rule: when invoice omits tier column, derive tier from billed rate table
+                if not eff_inv_tier and inv.premium and renewal and getattr(renewal, "current_rates", None):
+                    from rules.s16_census_vs_invoice import derive_invoice_tier_from_billed_rate
+                    _der_t, _der_note = derive_invoice_tier_from_billed_rate(
+                        inv_plan=inv.plan or e.plan,
+                        inv_premium=inv.premium,
+                        current_rates=renewal.current_rates,
+                    )
+                    if _der_t:
+                        eff_inv_tier = _der_t
+                        inv.tier = _der_t
+                        if _der_note:
+                            rr.notes.append((_der_note, False))
                 rr.plan, rr.tier, rr.inv_premium = inv.plan or e.plan, eff_inv_tier, inv.premium
                 if rr.plan and census_plan_raw:
                     F.plan_display_names.setdefault(rr.plan, census_plan_raw)
@@ -484,12 +522,26 @@ def run_comparison(census: Census, invs: list[InvoiceRecord], renewal: Optional[
                 if e.zip and inv.zip and e.zip[:5] != inv.zip[:5]:
                     issues.append("ZIP")
                 cov_std = std_coverage(cov)
-                inv_tier_std = std_coverage(inv.tier)
+                inv_tier_std = std_coverage(eff_inv_tier)
                 if cov_std in ACTIVE_TIERS and inv_tier_std in ACTIVE_TIERS and cov_std != inv_tier_std:
-                    issues.append(f"Tier (Census {cov} / Invoice {inv.tier})")
-                    red_issue = True
-                    cnt["tier_mismatch"] += 1
-                    exc("Tier mismatches", who, f"Census {cov} vs Invoice {inv.tier}")
+                    from rules.s16_census_vs_invoice import reconcile_ambiguous_invoice_tier
+                    _eff_t, _is_mm, _ambig_note = reconcile_ambiguous_invoice_tier(
+                        census_cov=cov_std,
+                        inv_tier=inv_tier_std,
+                        inv_raw_tier=getattr(inv, "raw_tier", "") or eff_inv_tier,
+                        inv_premium=inv.premium,
+                        inv_plan=inv.plan or e.plan,
+                        all_plan_invs=invs,
+                        has_spouse_dep=any(getattr(d, "role", "") in ("SP", "DP") for d in (e.dependents or [])),
+                        dep_count=len(e.dependents or []),
+                    )
+                    if _is_mm:
+                        issues.append(f"Tier (Census {cov} / Invoice {eff_inv_tier})")
+                        red_issue = True
+                        cnt["tier_mismatch"] += 1
+                        exc("Tier mismatches", who, f"Census {cov} vs Invoice {eff_inv_tier}")
+                    elif _ambig_note:
+                        rr.notes.append((_ambig_note, False))
                 if cov in ACTIVE_TIERS and any(t in inv.status.lower() for t in TERMINATED):
                     issues.append(f"Enrollment Status (Invoice: {inv.status})")
                     red_issue = True
@@ -570,7 +622,7 @@ def run_comparison(census: Census, invs: list[InvoiceRecord], renewal: Optional[
                     rr.plan, rr.tier = plan, tier
                     rr.status = "Not on invoice"
                     rr.result = "Expected - Waiting Period"
-                    rr.inv_premium = rates.get((plan, tier))
+                    rr.inv_premium = None  # Section 21.1: do not populate unsupported current premium
                     rr.notes.append(("WP Employee - Awaiting Eligibility", True))
                     if plan:
                         amt, status = renewal_for(plan, tier)
@@ -585,6 +637,15 @@ def run_comparison(census: Census, invs: list[InvoiceRecord], renewal: Optional[
                     rr.result = "Expected - Waiting Period"
                     rr.plan, rr.tier = None, None
                     rr.inv_premium = None
+                    rr.notes.append(("WP Employee - Plan Election Not Available", True))
+            elif not cov:
+                # Section 9 & 21: blank medical coverage status in source census + absent from invoice
+                # -> do not fabricate WO or Not On Invoice; request medical coverage status.
+                rr.status = "Not on invoice"
+                rr.result = "Not Billed - Medical Coverage Status Not Provided"
+                rr.result_red = False
+                rr.plan, rr.tier, rr.inv_premium, rr.renewal_premium = None, None, None, None
+                rr.notes.append(("No medical election in census; status requested.", False))
             elif cov in ACTIVE_TIERS:
                 rr.notes.append(("Census Employee Not Found On Invoice", True))
                 rr.result, rr.result_red = "Not On Invoice", True

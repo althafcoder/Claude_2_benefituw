@@ -95,16 +95,42 @@ def get_instruction_files() -> list[Path]:
         paths = [Path(p.strip()) for p in re.split(r"[,;]", override) if Path(p.strip()).exists()]
         if paths:
             return paths
-    files = [
-        p for p in INSTRUCTIONS_DIR.iterdir()
-        if p.is_file() and p.suffix.lower() in (".txt", ".docx", ".md", ".pdf")
-        and not p.name.startswith("~$") and not p.name.startswith(".")
-    ]
+    files = [p for p in INSTRUCTIONS_DIR.iterdir() if _is_instruction_file(p)]
+    if not files:
+        # Section-wise layout: backend/instructions/<folder>/<NN. TITLE>.md (one file per section).
+        # Use the most recently modified section folder.
+        dirs = [d for d in INSTRUCTIONS_DIR.iterdir() if d.is_dir() and not d.name.startswith((".", "_"))]
+        dirs = [d for d in dirs if any(_is_instruction_file(p) for p in d.iterdir())]
+        if dirs:
+            newest = max(dirs, key=lambda d: d.stat().st_mtime)
+            files = [p for p in newest.iterdir() if _is_instruction_file(p)]
+            files.sort(key=lambda p: (_section_number(p) or 999, p.name.lower()))
+            return files
     files.sort(key=lambda p: (
         0 if any(k in p.name.lower() for k in ("dynamic", "master", "unified", "combined", "instruction")) else 1,
         p.name.lower()
     ))
     return files
+
+
+def _is_instruction_file(p: Path) -> bool:
+    return (p.is_file() and p.suffix.lower() in (".txt", ".docx", ".md", ".pdf")
+            and not p.name.startswith("~$") and not p.name.startswith("."))
+
+
+def _section_number(p: Path) -> int | None:
+    m = re.match(r"^\s*(\d{1,2})\s*[.)\-_]", p.name)
+    return int(m.group(1)) if m else None
+
+
+def get_section_files() -> dict[int, Path]:
+    """Map section number -> file when instructions are stored one-file-per-section."""
+    out: dict[int, Path] = {}
+    for p in get_instruction_files():
+        n = _section_number(p)
+        if n is not None:
+            out.setdefault(n, p)
+    return out
 
 
 def get_instruction_doc_names() -> list[str]:
@@ -164,6 +190,11 @@ get_official_rei_instructions = get_official_instructions
 
 
 _STAGE_CHECKLISTS: dict[str, str] = {
+    "classify": (
+        "CRITICAL STAGE CHECKLIST (DOCUMENT CLASSIFICATION): Classify each uploaded document into its exact role "
+        "(census, invoice, renewal, ghq, rfp, payroll, deliverable, claims, plan_design, unknown). "
+        "Distinguish payroll/WC registers from medical invoices, SBCs named by plan ID as plan_design, and prior outputs as deliverable."
+    ),
     "prospect": (
         "CRITICAL STAGE CHECKLIST (PROSPECT): Extract company legal name, state, SIC/NAICS, "
         "requested effective date, current carrier, PEO status, and funding type. Do not fabricate missing fields."
@@ -202,31 +233,31 @@ _STAGE_CHECKLISTS: dict[str, str] = {
 }
 
 
+from rules.manifest import STAGE_SECTIONS as _SCOPE_SECTIONS, get_stage_files
+
+
 def get_scoped_instructions(scope: str = "full") -> str:
-    """Return task-scoped instruction slices to prevent prompt dilution while preserving governing rules.
-    
-    Scopes:
-    - 'prospect': Sections 1, 2, 3, 4, 5, 7, 22, 28, 29, 31
-    - 'census': Sections 1, 6, 8, 9, 10, 17, 21, 24, 25, 26, 29, 30, 31
-    - 'invoice': Sections 1, 5, 11, 12, 16, 18, 19, 20, 26, 28, 29, 30, 31
-    - 'renewal': Sections 1, 13, 14, 19, 20, 25, 26, 28, 29, 30, 31
-    - 'full': All sections
+    """Return task-scoped instruction slices from `backend/rules/manifest.py`.
+
+    When instructions are stored one-file-per-section, loads ONLY the required `.md`
+    files for that stage (no regex splitting, no cross-section rule leakage).
     """
     full_inst = get_official_instructions()
     if not scope or scope == "full":
         return full_inst
 
-    scope_sections = {
-        "prospect": (1, 2, 3, 4, 5, 7, 22, 28, 29, 31),
-        "census": (1, 6, 8, 9, 10, 17, 21, 24, 25, 26, 29, 30, 31),
-        "invoice": (1, 5, 11, 12, 16, 18, 19, 20, 26, 28, 29, 30, 31),
-        "renewal": (1, 13, 14, 19, 20, 25, 26, 28, 29, 30, 31),
-        "blueprint": (1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 13, 14, 32),
-        "audit": (1, 2, 3, 4, 11, 13, 14, 18, 23, 25, 32),
-    }
-    target_nums = set(scope_sections.get(scope, ()))
+    target_nums = set(_SCOPE_SECTIONS.get(scope, ()))
     if not target_nums:
         return full_inst
+
+    sec_files = get_section_files()
+    if len(sec_files) >= 5:
+        chosen = get_stage_files(scope, sec_files)
+        body = "\n\n\n".join(
+            f"===== SECTION FILE: {p.name} =====\n\n{_read_instruction_file(p).strip()}" for p in chosen
+        )
+        checklist = _STAGE_CHECKLISTS.get(scope, "")
+        return f"{checklist}\n\n{body}" if checklist else body
 
     parts = re.split(r'(?m)\r?\n(?=[0-9]{1,2}\.\s+[A-Z][A-Z0-9\s,/\-&():]{2,}\r?\n)', full_inst)
     if len(parts) <= 1:
@@ -236,7 +267,7 @@ def get_scoped_instructions(scope: str = "full") -> str:
     sec_re = re.compile(r'^([0-9]{1,2})\.\s+[A-Z][A-Z0-9\s,/\-&():]{2,}')
     for part in parts[1:]:
         m = sec_re.match(part.strip())
-        if m and (int(m.group(1)) in target_nums or int(m.group(1)) >= 32):
+        if m and int(m.group(1)) in target_nums:
             selected_parts.append(part.strip())
 
     if len(selected_parts) <= 1:
@@ -1173,9 +1204,9 @@ Return JSON only:
 
 
 def classify_document(text: str, filename: str) -> str:
-    """Classify document role strictly adhering to official definitions."""
+    """Classify document role strictly adhering to official definitions (stage-scoped)."""
     set_current_tracking(file_name=filename, step_name="document_classification")
-    instructions = get_official_instructions()
+    instructions = get_scoped_instructions("classify")
     doc_name = get_instruction_doc_name()
 
     prompt = f"""You are operating strictly under the official instructions from {doc_name}:

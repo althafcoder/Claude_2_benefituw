@@ -12,8 +12,15 @@ import pandas as pd
 from classifier import Header, body, detect_header
 from models import Census, Person
 from readers import RawDoc
-from utils import (build_gender_candidate, clean, display_name, is_blank, is_unavailable_gender,
-                   is_valid_person_name, name_key, norm_key, parse_date, recover_ocr_name, resolve_gender_candidates, split_full_name,
+from rules.s09_s21_status_precedence import (
+    detect_explicit_non_enrollment,
+    is_non_enrollment_plan_text,
+    resolve_blank_coverage_status,
+    sync_dependent_coverage_tiers,
+)
+from utils import (build_gender_candidate, clean, display_name, is_blank, is_effective_waive_reason,
+                   is_unavailable_gender, is_valid_person_name, name_key, norm_key, parse_date,
+                   recover_ocr_name, resolve_gender_candidates, split_full_name,
                    std_cobra, std_coverage, std_gender, std_relationship, std_zip, to_money,
                    coverage_code_inferred)
 
@@ -54,6 +61,8 @@ class _State:
     anchored_medical_plans: set = field(default_factory=set)
     inferred_non_med_plans: set = field(default_factory=set)
     pt_defining_files: set = field(default_factory=set)
+    has_spreadsheet_employees: bool = False
+    current_doc_ext: str = ""
 
 
 def _next_record_id(st: _State) -> str:
@@ -190,7 +199,7 @@ def _is_non_medical(plan_name: str, plan_type: str = "") -> bool:
     non_med_res = (
         r"\b(dent|dental)\b", r"\b(vis|vision)\b", r"\b(life|lif)[\d\-]*\b", r"\b(disab|disability)\b",
         r"\b(ltd|std)[\d\-]*\b", r"\b(accid|accident)\b", r"\b(fsa|dca)\b", r"\b(legal)\b", r"\b(pet)\b",
-        r"\b(indemn|indemnity)\b", r"\b(crit|critical)\b", r"\b(identity)\b", r"\bad&d\b",
+        r"\b(indemn|indemnity|hosp|hospital|hos|wagmo|gtl|lgl|crl)\b", r"\b(crit|critical)\b", r"\b(identity)\b", r"\bad&d\b",
         r"\b(basic\s+life|group\s+life|voluntary\s+life|add\s+\d+k?)\b",
         r"\b(spending|401k|401\(k\)|401\s*k|retirement|pension|commuter|transit|parking|eap)\b"
     )
@@ -374,8 +383,15 @@ def _standardise(p: Person, row_vals: dict, is_employee: bool, st: _State) -> No
             p.waive_reason = f"Source code '{clean(cov)}'"
         p.note(f"Coverage code '{clean(cov)}' interpreted as {p.coverage} - confirm with agent", orange=True)
     w_reason = clean(row_vals.get("waive_reason", getattr(p, "waive_reason", "")))
-    if w_reason:
+    if w_reason and is_effective_waive_reason(
+        w_reason,
+        coverage=p.coverage,
+        cov_raw=p.cov_raw,
+        plan=clean(row_vals.get("plan")),
+    ):
         p.waive_reason = w_reason
+    else:
+        w_reason = ""
     if clean(cov).lower() in ("waived", "wo", "waiver", "opt out", "opted out", "w") or (not p.coverage and w_reason):
         p.coverage = "WO"
     if is_employee and clean(cov) and not p.coverage and clean(cov).lower() not in ("enrolled", "active", "yes"):
@@ -406,7 +422,25 @@ def _standardise(p: Person, row_vals: dict, is_employee: bool, st: _State) -> No
         )
         p.cobra = "Y" if cobra_cand == "Y" else (cobra_cand or getattr(p, "cobra", "") or "N")
         raw_plan_val = clean(row_vals.get("plan"))
-        if raw_plan_val.lower() in ("0", "0.0", "none", "null", "nan", "cobra", "cobra enrollee", "cobra participant"):
+        # Section 9 & 21 deterministic rule: check explicit non-enrollment in Plan / Plan Description
+        # BEFORE placeholder cleanup strips tokens like "None" or "No medical enrollment".
+        exp_code, exp_reason = detect_explicit_non_enrollment(
+            raw_plan=raw_plan_val,
+            cov_raw=p.cov_raw,
+            waive_reason=w_reason,
+            raw_row=p.raw_data.get("row") if isinstance(p.raw_data, dict) else None,
+            headers=p.raw_data.get("headers") if isinstance(p.raw_data, dict) else None,
+        )
+        if exp_code and not p.coverage:
+            p.coverage = exp_code
+            if exp_code in ("WO", "RC") and not getattr(p, "waive_reason", ""):
+                p.waive_reason = exp_reason
+        if (
+            raw_plan_val.lower() in ("0", "0.0", "none", "null", "nan", "cobra", "cobra enrollee", "cobra participant")
+            or is_non_enrollment_plan_text(raw_plan_val)
+        ):
+            if p.coverage in ("WO", "RC") and raw_plan_val and raw_plan_val.lower() not in ("0", "0.0", "none", "null", "nan") and not getattr(p, "waive_reason", ""):
+                p.waive_reason = raw_plan_val
             raw_plan_val = ""
         p.plan = raw_plan_val
         if clean(cov) in ("0", "0.0") and not p.plan:
@@ -419,9 +453,16 @@ def _standardise(p: Person, row_vals: dict, is_employee: bool, st: _State) -> No
         p.eligibility_class = clean(row_vals.get("eligibility_class"))
         p.worker_category = clean(row_vals.get("worker_category"))
         p.position_status = clean(row_vals.get("position_status"))
-        p.waive_reason = clean(row_vals.get("waive_reason")) or getattr(p, "waive_reason", "")
+        raw_wr_emp = clean(row_vals.get("waive_reason"))
+        if raw_wr_emp and is_effective_waive_reason(raw_wr_emp, coverage=p.coverage, cov_raw=p.cov_raw, plan=p.plan):
+            p.waive_reason = raw_wr_emp
+        else:
+            p.waive_reason = getattr(p, "waive_reason", "")
         p.job_title = clean(row_vals.get("job_title"))
         p.salary = clean(row_vals.get("salary"))
+        # Section 10 deterministic rule: preserve employee Email & Phone into raw_data for SBU/RAPT output
+        from rules.s10_standardization import populate_sbu_optional_fields
+        populate_sbu_optional_fields(p)
         if p.coverage in ("WO", "RC"):
             if p.plan and p.plan.lower() in ("cost", "waive", "waived", "waiver", "opt out", "opted out", "other", "other coverage", "spouse", "spousal", "medicare", "va", "none", "na", "n/a", "declined", "decline", "refused", "refuse"):
                 if not p.waive_reason:
@@ -437,7 +478,11 @@ def _standardise(p: Person, row_vals: dict, is_employee: bool, st: _State) -> No
             or std_cobra(row_vals.get("worker_category"))
         )
         p.cobra = "Y" if cobra_cand == "Y" else (cobra_cand or getattr(p, "cobra", "") or "N")
-        p.waive_reason = clean(row_vals.get("waive_reason")) or getattr(p, "waive_reason", "")
+        raw_wr_dep = clean(row_vals.get("waive_reason"))
+        if raw_wr_dep and is_effective_waive_reason(raw_wr_dep, coverage=p.coverage, cov_raw=p.cov_raw, plan=p.plan):
+            p.waive_reason = raw_wr_dep
+        else:
+            p.waive_reason = getattr(p, "waive_reason", "")
 
     if not p.first or not p.last:
         p.note("Missing Employee Name" if is_employee else "Missing Dependent Name")
@@ -618,6 +663,21 @@ def _register_employee(
         if nk and existing not in st.by_name.get(nk, []):
             st.by_name.setdefault(nk, []).append(existing)
         return existing
+
+    # Guard 1 + Guard 2: Never let unmatched sparse/fractured PDF rows (blank DOB & Gender)
+    # or obvious non-person legend/single-letter rows create brand-new employees when
+    # structured spreadsheet census files have already populated canonical employees.
+    from rules.s09_s21_status_precedence import should_block_sparse_pdf_new_employee
+    if should_block_sparse_pdf_new_employee(
+        p,
+        source_ext=st.current_doc_ext,
+        has_spreadsheet_employees=st.has_spreadsheet_employees,
+    ):
+        log.info(
+            "Skipping unmatched sparse/non-person row '%s %s' from %s (ext=%s, dob=%r, gender=%r, spreadsheet_emps=%s)",
+            p.first, p.last, fname, st.current_doc_ext, p.dob, p.gender, st.has_spreadsheet_employees,
+        )
+        return p
 
     if not p.record_id:
         p.record_id = _next_record_id(st)
@@ -977,7 +1037,7 @@ def _parse_table(
                                    "salary": r.g("salary"), "coverage_header": _col_label(r, "coverage")})
                 p_emp = Person("EE", ef, el, source=fname, sub_id=r.t("sub_id"), rel_raw="EE")
                 p_emp.record_id = _next_record_id(st)
-                p_emp.raw_data = {"file": fname, "table": tname, "row": series.to_dict()}
+                p_emp.raw_data = {"file": fname, "table": tname, "row": series.to_dict(), "headers": list(hdr.labels)}
                 p_emp.coverage_associations.append(dict(cov_assoc))
                 _standardise(p_emp, values, True, st)
                 canon = _register_employee(p_emp, fname, st, is_dep_listing=True, tname=tname, is_non_med=is_non_med)
@@ -1031,8 +1091,24 @@ def _parse_table(
             continue
         rel_raw = r.t("relationship")
         rel = std_relationship(rel_raw) if "relationship" in cols else "EE"
+        _rel_cov_typo = ""
         if "relationship" in cols and rel_raw and not rel:
-            rel = "?"            # present but unrecognised -> treated as a dependent w/o relationship
+            # Dynamic guard: if the client accidentally entered a coverage tier/status code
+            # (e.g. EC, ES, FAM, EF, WO, WP, NE, RC) in the Relationship column, treat the
+            # row as an Employee (EE) rather than coercing it into a Child (CH) dependent.
+            _rel_nk = norm_key(rel_raw)
+            _COVERAGE_CODES_IN_REL = {
+                "es", "ec", "fam", "ef", "wo", "wp", "ne", "rc",
+                "employeeonly", "employeespouse", "employeeandspouse", "employeeplusspouse",
+                "employeechild", "employeechildren", "employeeandchild", "employeeandchildren",
+                "employeepluschild", "employeepluschildren", "employeefamily", "employeefam",
+                "family", "waived", "waive", "waitingperiod", "noteligible", "refused",
+            }
+            if _rel_nk in _COVERAGE_CODES_IN_REL:
+                rel = "EE"
+                _rel_cov_typo = std_coverage(rel_raw)
+            else:
+                rel = "?"            # present but unrecognised -> treated as a dependent w/o relationship
         if "relationship" in cols and not rel_raw:
             rel = "EE"
 
@@ -1155,6 +1231,13 @@ def _parse_table(
 
         # ---- employee row
         p = Person("EE", first, last, source=fname, sub_id=r.t("sub_id"), rel_raw=rel_raw)
+        if _rel_cov_typo:
+            if not values.get("coverage"):
+                values["coverage"] = _rel_cov_typo
+            p.note(
+                f"Source Relationship column held coverage code '{rel_raw}'; treated as Employee (EE) - please confirm.",
+                red=False,
+            )
         p.record_id = _next_record_id(st)
         p.raw_data = {"file": fname, "table": tname, "row": series.to_dict(), "headers": list(hdr.labels)}
         p.coverage_associations.append(dict(cov_assoc))
@@ -1412,7 +1495,12 @@ def refine_non_enrolled_statuses(census: Census, reference_date=None,
         if e.coverage and e.coverage.upper() not in ("", "ENROLLED", "ACTIVE", "YES", "Y", "TRUE"):
             continue                                    # a real tier already assigned - leave alone
 
-        has_waiver = bool(clean(e.waive_reason))
+        has_waiver = is_effective_waive_reason(
+            getattr(e, "waive_reason", ""),
+            coverage=e.coverage,
+            cov_raw=getattr(e, "cov_raw", ""),
+            plan=getattr(e, "plan", ""),
+        )
         cat = _category_code(e.worker_category)
         eclass = _category_code(e.eligibility_class)
 
@@ -1476,17 +1564,43 @@ def refine_non_enrolled_statuses(census: Census, reference_date=None,
                 e.cobra = "N"
             continue
 
-        # 3) Default: eligible, active, not enrolled -> waived / not enrolled.
+        # 3) Section 9.3 & 21 deterministic fallback: NEVER fabricate WO merely because
+        # demographic fields (hire_date, sub_id, eligibility_class, worker_category) exist.
+        # Only assign WO when explicit waiver or explicit non-enrollment evidence is present;
+        # otherwise leave coverage blank so downstream reports "Coverage Status Not Provided".
         has_blocker = False
         pos = clean(e.position_status)
         if pos and re.search(r"\b(terminat|inactive|separat|cobra)\b", pos, re.I):
             has_blocker = True
-        if not has_blocker and (has_waiver or e.sub_id or hire or e.eligibility_class or e.worker_category):
-            e.coverage = "WO"
-            if not e.plan:
-                e.plan = "NA"
-            if not e.cobra:
-                e.cobra = "N"
+        exp_code, exp_reason = detect_explicit_non_enrollment(
+            raw_plan=getattr(e, "plan", ""),
+            cov_raw=getattr(e, "cov_raw", ""),
+            waive_reason=getattr(e, "waive_reason", ""),
+            raw_row=e.raw_data.get("row") if isinstance(getattr(e, "raw_data", None), dict) else None,
+            headers=e.raw_data.get("headers") if isinstance(getattr(e, "raw_data", None), dict) else None,
+        )
+        if not has_blocker:
+            resolved_cov, _ = resolve_blank_coverage_status(
+                current_coverage=e.coverage,
+                cov_raw=getattr(e, "cov_raw", ""),
+                has_waiver_evidence=bool(has_waiver),
+                explicit_non_enrolled=exp_code,
+                is_wp=False,
+                roster_authoritative=False,
+                has_active_plan=bool(clean(e.plan) and not is_non_enrollment_plan_text(e.plan)),
+                is_billed_on_invoice=False,
+                has_medical_roster=True,
+                derived_active_tier="",
+            )
+            if resolved_cov:
+                e.coverage = resolved_cov
+                if resolved_cov in ("WO", "NE", "WP", "RC"):
+                    if not e.plan or is_non_enrollment_plan_text(e.plan):
+                        e.plan = "NA"
+                    if not e.cobra:
+                        e.cobra = "N"
+                    if resolved_cov in ("WO", "RC") and exp_reason and not getattr(e, "waive_reason", ""):
+                        e.waive_reason = exp_reason
 
     # Census-wide blank coverage tier derivation: when NO employee has a populated coverage code
     # (e.g. an unpopulated 'Medical Coverage (Y/N)' column) AND dependents are listed on the census,
@@ -2059,17 +2173,22 @@ def _link_dependents(st: _State, effective_date=None) -> None:
 
         if emp is None and ref.positional is not None and not (ref.sub_id or ref.emp_key):
             same_table_pos = (ref.file, ref.table) in st.tables_of.get(id(ref.positional), set())
+            pos_zip = (ref.positional.zip or "")[:5]
+            dep_zip = (p.zip or "")[:5]
+            pos_tier = (ref.positional.coverage or "").strip().upper()
+            zip_conflicts = bool(pos_zip and dep_zip and pos_zip != dep_zip)
+            tier_conflicts = bool(pos_tier and not _tier_admits_dep(pos_tier, p.role, p.rel_raw))
+            pos_last = re.sub(r"[^a-z0-9]", "", (ref.positional.last or "").lower())
+            dep_last = re.sub(r"[^a-z0-9]", "", (p.last or "").lower())
+            same_surname = bool(pos_last and dep_last and (pos_last == dep_last or pos_last in dep_last or dep_last in pos_last))
             if same_table_pos:
-                # Stacked/horizontal continuation row directly beneath an employee on the SAME worksheet:
-                # link to that employee so non-medical/EE-tier dependents are cleanly moved to excluded_dependents
-                # instead of piling up as ghost unassigned_dependents.
-                emp = ref.positional
+                # Attach stacked continuation row to the preceding employee ONLY when non-medical
+                # OR at least household/tier signals don't all conflict simultaneously.
+                # Prevents silently attaching a medical dependent to an unrelated EE-only stranger
+                # (different surname + different ZIP + EE-only tier) and dropping them as EXCLUDE_NON_MEDICAL.
+                if ref.is_non_med or not (zip_conflicts and tier_conflicts and not same_surname):
+                    emp = ref.positional
             else:
-                pos_zip = (ref.positional.zip or "")[:5]
-                dep_zip = (p.zip or "")[:5]
-                pos_tier = (ref.positional.coverage or "").strip().upper()
-                zip_conflicts = bool(pos_zip and dep_zip and pos_zip != dep_zip)
-                tier_conflicts = bool(pos_tier and not _tier_admits_dep(pos_tier, p.role, p.rel_raw))
                 if not zip_conflicts and not tier_conflicts:
                     emp = ref.positional
         if emp is None:
@@ -2148,14 +2267,26 @@ def _link_dependents(st: _State, effective_date=None) -> None:
 
     # Partition candidate dependents into active medical vs excluded non-medical-only
     for emp in st.employees:
+        emp_has_active_cov = bool(emp.coverage and emp.coverage.upper() in ("EE", "ES", "EC", "FAM", "EF", "COUPLE"))
         emp_is_waived = bool(
-            getattr(emp, "waive_reason", "") or
+            (not emp_has_active_cov and is_effective_waive_reason(
+                getattr(emp, "waive_reason", ""),
+                coverage=emp.coverage,
+                cov_raw=getattr(emp, "cov_raw", ""),
+                plan=getattr(emp, "plan", ""),
+            )) or
             (emp.cov_raw and clean(emp.cov_raw).lower() in ("waived", "wo", "waiver", "opt out", "opted out")) or
             (emp.coverage and emp.coverage.upper() in ("WO", "RC", "NE", "WP"))
         )
         for d in cand_deps_by_emp.get(id(emp), []):
+            d_has_active_cov = bool(getattr(d, "coverage", "") and d.coverage.upper() in ("EE", "ES", "EC", "FAM", "EF", "COUPLE"))
             d_is_waived = bool(
-                getattr(d, "waive_reason", "") or
+                (not d_has_active_cov and is_effective_waive_reason(
+                    getattr(d, "waive_reason", ""),
+                    coverage=getattr(d, "coverage", ""),
+                    cov_raw=getattr(d, "cov_raw", ""),
+                    plan=getattr(d, "plan", ""),
+                )) or
                 (getattr(d, "cov_raw", "") and clean(d.cov_raw).lower() in ("waived", "wo", "waiver", "opt out", "opted out")) or
                 (getattr(d, "coverage", "") and d.coverage.upper() in ("WO", "RC", "NE", "WP"))
             )
@@ -2232,8 +2363,17 @@ def _link_dependents(st: _State, effective_date=None) -> None:
             st.census.raw_dependent_rows += 1
 
     for emp in st.employees:
-        # If employee has explicit waiver evidence, enforce WO immediately
-        if getattr(emp, "waive_reason", "") or (emp.cov_raw and clean(emp.cov_raw).lower() in ("waived", "wo", "waiver", "opt out", "opted out", "w")):
+        # If employee has genuine waiver evidence without an explicit active medical tier, enforce WO immediately
+        emp_has_active_tier = bool(emp.coverage and emp.coverage.upper() in ("EE", "ES", "EC", "FAM", "EF", "COUPLE"))
+        if (
+            (not emp_has_active_tier and is_effective_waive_reason(
+                getattr(emp, "waive_reason", ""),
+                coverage=emp.coverage,
+                cov_raw=getattr(emp, "cov_raw", ""),
+                plan=getattr(emp, "plan", ""),
+            ))
+            or (emp.cov_raw and clean(emp.cov_raw).lower() in ("waived", "wo", "waiver", "opt out", "opted out", "w"))
+        ):
             emp.coverage = "WO"
             if not emp.plan:
                 emp.plan = "NA"
@@ -2260,12 +2400,10 @@ def _link_dependents(st: _State, effective_date=None) -> None:
             elif not emp.plan and getattr(emp, "coverage_associations", None) and all(
                 not a.get("is_medical", True) for a in emp.coverage_associations
             ):
-                # Employee actively enrolled in non-medical benefits (Dental/Vision/Life/LTD)
-                # in a multi-benefit roster with zero Medical rows -> Waived Medical (WO)
-                if not getattr(emp, "waive_reason", ""):
-                    emp.waive_reason = "Enrolled in non-medical benefits only (waived medical)"
-                emp.coverage = "WO"
-                emp.plan = "NA"
+                # Section 9.2 & 21: employee appears ONLY on non-medical/statutory benefit rows
+                # (e.g. NY DBL/PFL, Dental, Vision) with zero medical election rows and no explicit
+                # waiver statement -> leave medical coverage blank (status not provided; never fabricate WO).
+                emp.coverage = ""
                 if not emp.cobra:
                     emp.cobra = "N"
             elif has_medical_roster and not emp.plan:
@@ -2283,11 +2421,10 @@ def _link_dependents(st: _State, effective_date=None) -> None:
 
         # Propagate coverage, cobra, zip, and plan to linked dependents
         _infer_generic_dependent_roles(emp, eff)
+        sync_dependent_coverage_tiers(emp)
         for dep in emp.dependents:
             dep.employee = emp
             dep.subscriber_id = emp.record_id
-            if not dep.coverage:
-                dep.coverage = emp.coverage
             if not dep.cobra:
                 dep.cobra = emp.cobra or "N"
             if not dep.zip and emp.zip:
@@ -2371,7 +2508,12 @@ def _is_non_census_or_example_sheet(tname: str, df: pd.DataFrame) -> bool:
     clean_name = str(tname or "").strip().lower()
     if clean_name in NON_CENSUS_SHEET_NAMES:
         return True
-    if any(tok in clean_name for tok in ("example", "sample", "data validation", "generic conv", "generic_conv", "internal use", "definitions")):
+    if any(tok in clean_name for tok in (
+        "example", "sample", "data validation", "generic conv", "generic_conv",
+        "internal use", "definitions", "ichra", "disclosure", "medical costs",
+        "medical alt", "cost analysis", "company info", "company information",
+        "proposal", "benefit & cost",
+    )):
         return True
     if not isinstance(df, pd.DataFrame) or df.empty:
         return False
@@ -2596,11 +2738,7 @@ def _parse_llm_census_rows(doc: RawDoc, rows: list[dict], st: _State) -> bool:
             p.eligibility_status = "WAITING_PERIOD"
 
         if rel == "EE":
-            st.census.raw_employee_rows += 1
-            st.employees.append(p)
-            st.by_name.setdefault(name_key(fn, ln), []).append(p)
-            if p.dob:
-                st.by_nd[(name_key(fn, ln), p.dob)] = p
+            _register_employee(p, doc.name, st, tname="__llm__")
         else:
             st.census.raw_dependent_rows += 1
             st.saw_dependent_source = True
@@ -2702,8 +2840,8 @@ def _prepare_doc_tables(doc: RawDoc) -> list[tuple[str, pd.DataFrame]]:
     # When one sheet is a comprehensive primary census roster (has relationship + coverage + dob and >= 5 people),
     # exclude secondary conversion/template/macro tabs (e.g. 'SAIL', 'CRQS Census', 'Census Template', 'BCBS MI', 'UHC')
     # whose valid person names are empty or a subset (>= 80% overlap) of the primary sheet and carry no distinct plans.
-    is_excel = getattr(doc, "ext", "").lower() in (".xlsx", ".xls", ".xlsm") or (
-        getattr(doc, "path", None) and getattr(doc.path, "suffix", "").lower() in (".xlsx", ".xls", ".xlsm")
+    is_excel = getattr(doc, "ext", "").lower() in (".xlsx", ".xls", ".xlsm", ".ods") or (
+        getattr(doc, "path", None) and getattr(doc.path, "suffix", "").lower() in (".xlsx", ".xls", ".xlsm", ".ods")
     )
     if is_excel and len(combined) > 1:
         sheet_infos = [
@@ -2752,13 +2890,17 @@ def build_census(
     ordered_docs = sorted(
         census_docs,
         key=lambda d: (
-            0 if getattr(d, "path", None) and getattr(d.path, "suffix", "").lower() in (".xlsx", ".xls", ".csv") and "census" in d.name.lower()
-            else (1 if getattr(d, "path", None) and getattr(d.path, "suffix", "").lower() in (".xlsx", ".xls", ".csv")
+            0 if getattr(d, "path", None) and getattr(d.path, "suffix", "").lower() in (".xlsx", ".xlsm", ".xls", ".ods", ".csv") and "census" in d.name.lower()
+            else (1 if getattr(d, "path", None) and getattr(d.path, "suffix", "").lower() in (".xlsx", ".xlsm", ".xls", ".ods", ".csv")
             else (2 if "census" in d.name.lower() else 3))
         )
     )
     for doc in ordered_docs:
         used_any = False
+        st.current_doc_ext = (
+            getattr(doc, "ext", "")
+            or (getattr(doc.path, "suffix", "") if getattr(doc, "path", None) else "")
+        ).lower()
         from census_config import LLM_FIRST, USE_LLM_FALLBACK
         from llm_client import set_current_tracking
         set_current_tracking(file_name=doc.name, step_name="census_rows_extraction")
@@ -2775,6 +2917,11 @@ def build_census(
                 for sc in (getattr(blueprint, "census_schemas", None) or [])
             )
         )
+        _is_quote_options_doc = bool(re.search(
+            r"(?:insurance[\s_\-]*options|quote|proposal|renewal[\s_\-]*options)",
+            doc.name or "",
+            re.I,
+        ))
         for tname, tdf in tables:
             parsed_ok = False
             try:
@@ -2810,20 +2957,23 @@ def build_census(
 
             # Table-level fallback if this specific table failed but document had other tables
             if not parsed_ok and USE_LLM_FALLBACK and _is_candidate_census_table(tname, tdf):
-                try:
-                    from llm_client import extract_census_rows
-                    csv_text = f"=== Sheet: {tname} ===\n" + tdf.to_csv(index=False)
-                    t_rows = extract_census_rows(csv_text, file_name=f"{doc.name} [{tname}]", max_chunks=5)
-                    if t_rows and _parse_llm_census_rows(doc, t_rows, st):
-                        used_any = True
-                        log.info("Table-level fallback extracted %d records from %s/%s", len(t_rows), doc.name, tname)
-                except Exception as _fb_exc:
-                    log.debug("Table-level fallback skipped for %s/%s: %s", doc.name, tname, _fb_exc)
+                if _is_quote_options_doc and st.employees:
+                    log.info("Skipping table-level LLM fallback on quote/options file %s/%s (employees already parsed)", doc.name, tname)
+                else:
+                    try:
+                        from llm_client import extract_census_rows
+                        csv_text = f"=== Sheet: {tname} ===\n" + tdf.to_csv(index=False)
+                        t_rows = extract_census_rows(csv_text, file_name=f"{doc.name} [{tname}]", max_chunks=5)
+                        if t_rows and _parse_llm_census_rows(doc, t_rows, st):
+                            used_any = True
+                            log.info("Table-level fallback extracted %d records from %s/%s", len(t_rows), doc.name, tname)
+                    except Exception as _fb_exc:
+                        log.debug("Table-level fallback skipped for %s/%s: %s", doc.name, tname, _fb_exc)
             elif not parsed_ok and not tdf.empty and not _is_candidate_census_table(tname, tdf):
                 log.info("Skipping table-level LLM fallback for %s/%s (not a candidate census roster)", doc.name, tname)
 
         # 2. LLM-First Semantic Extraction (for unstructured documents, PDF rosters, emails, or tables without recognized headers)
-        if not used_any and (LLM_FIRST or USE_LLM_FALLBACK):
+        if not used_any and (LLM_FIRST or USE_LLM_FALLBACK) and not (_is_quote_options_doc and st.employees):
             try:
                 log.info("Applying LLM-First semantic extraction for census: %s", doc.name)
                 rows = _extract_census_rows_smart(doc)
@@ -2835,7 +2985,7 @@ def build_census(
                 log.warning("LLM-First census extraction failed for %s: %s", doc.name, exc)
 
         # 3. Last fallback if still not used
-        if not used_any and (doc.text or "").strip() and USE_LLM_FALLBACK:
+        if not used_any and (doc.text or "").strip() and USE_LLM_FALLBACK and not (_is_quote_options_doc and st.employees):
             try:
                 from llm_client import extract_census_rows
                 rows = extract_census_rows(doc.text, file_name=doc.name, max_chunks=5)
@@ -2846,9 +2996,15 @@ def build_census(
 
         if used_any:
             st.census.files_used.append(doc.name)
+            if st.current_doc_ext in (".xlsx", ".xlsm", ".xls", ".ods", ".csv") and st.employees:
+                st.has_spreadsheet_employees = True
         else:
             log.warning("No census table recognised in %s", doc.name)
 
+    from rules.s09_s21_status_precedence import deduplicate_employees_by_name_dob
+    _merged_dups = deduplicate_employees_by_name_dob(st.employees, st.census.people)
+    if _merged_dups:
+        log.info("Cross-file employee deduplication merged %d duplicate employee record(s)", _merged_dups)
     _link_dependents(st, effective_date=effective_date)
     _order_output(st)
     for p in st.census.people:

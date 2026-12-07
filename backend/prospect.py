@@ -719,12 +719,19 @@ def build_prospect(
     if pr.state and "," in pr.state:
         pr.state = pr.state.split(",")[0].strip()
 
-    # Extract or normalize state if needed
+    # Extract or normalize state if needed (Section 4 deterministic AcroForm + RFP/GHQ state fallback)
     if not pr.state and pr.city_state_zip:
         from router import normalize_state
         st = normalize_state(pr.city_state_zip)
         if st:
             pr.state = st
+    if not pr.state and all_docs:
+        from rules.s04_routing import extract_state_from_acroform_and_text
+        _acro_st, _acro_csz = extract_state_from_acroform_and_text(all_docs)
+        if _acro_st:
+            pr.state = _acro_st
+            if not pr.city_state_zip and _acro_csz:
+                pr.city_state_zip = _acro_csz
 
     m_zip = re.search(r"\b(\d{5})$", pr.city_state_zip or "")
     if m_zip and all_docs:
@@ -738,6 +745,10 @@ def build_prospect(
     pr.sales_person = merged.get("sales_person", "")
     if pr.sales_person and pr.sales_person == pr.referral:
         pr.sales_person = ""
+
+    # Section 22 deterministic sanitization: reject toll-free carrier phones, form labels, and ZIP+4 artifacts
+    from rules.s22_prospect_info import sanitize_prospect_info
+    sanitize_prospect_info(pr)
 
     required = [pr.effective_date, pr.sic, pr.company, pr.address, pr.city_state_zip, pr.referral, pr.sales_person]
     has_source = bool(sources) or found_in_other

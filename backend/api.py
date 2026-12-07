@@ -261,6 +261,7 @@ class PipelineResponse(BaseModel):
     prospect: Optional[dict] = Field(default_factory=dict, description="Full prospect metadata block")
     instructions_doc: Optional[str] = Field(None, description="Active official instruction document")
     learning_engine: Optional[dict] = Field(default_factory=dict, description="Learning Engine validation report and audit status")
+    delivery_gate: Optional[dict] = Field(default_factory=dict, description="Section 30.15 saved-workbook delivery gate verification outcome")
 
 
 class ExtractedFileItem(BaseModel):
@@ -456,22 +457,25 @@ def _pipeline_response(res: dict) -> dict:
         or ""
     )
 
+    delivery_gate = res.get("delivery_gate") or {"passed": True, "status": "PASSED", "withheld_files": [], "errors": []}
+    gate_passed = bool(delivery_gate.get("passed", True))
     return {
-        "success": True,
-        "output_filename": out_file.name if out_file else None,
-        "txt_filename": txt_file.name if txt_file else None,
-        "download_xlsx_url": f"/api/download/{out_file.name}" if out_file else None,
-        "download_txt_url": f"/api/download/{txt_file.name}" if txt_file else None,
-        "sbu_filename": sbu_file.name if sbu_file else None,
-        "download_sbu_url": f"/api/download/{sbu_file.name}" if sbu_file else None,
-        "email_filename": email_file.name if email_file else None,
-        "download_email_url": f"/api/download/{email_file.name}" if email_file else None,
-        "all_zip_filename": all_zip_file.name if all_zip_file else None,
-        "download_all_zip_url": f"/api/download/{all_zip_file.name}" if all_zip_file else None,
+        "success": gate_passed,
+        "output_filename": out_file.name if (out_file and out_file.exists()) else None,
+        "txt_filename": txt_file.name if (txt_file and txt_file.exists()) else None,
+        "download_xlsx_url": f"/api/download/{out_file.name}" if (out_file and out_file.exists()) else None,
+        "download_txt_url": f"/api/download/{txt_file.name}" if (txt_file and txt_file.exists()) else None,
+        "sbu_filename": sbu_file.name if (sbu_file and sbu_file.exists()) else None,
+        "download_sbu_url": f"/api/download/{sbu_file.name}" if (sbu_file and sbu_file.exists()) else None,
+        "email_filename": email_file.name if (email_file and email_file.exists()) else None,
+        "download_email_url": f"/api/download/{email_file.name}" if (email_file and email_file.exists()) else None,
+        "all_zip_filename": all_zip_file.name if (all_zip_file and all_zip_file.exists()) else None,
+        "download_all_zip_url": f"/api/download/{all_zip_file.name}" if (all_zip_file and all_zip_file.exists()) else None,
         "email_text": res.get("email_text", ""),
         "carrier": res.get("carrier", ""),
         "state": res.get("state", ""),
         "learning_engine": res.get("learning_engine") or {},
+        "delivery_gate": delivery_gate,
         "company": comp,
         "prospect_name": comp,
         "company_name": comp,

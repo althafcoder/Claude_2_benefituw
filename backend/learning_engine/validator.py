@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import census_config as C
-from utils import clean, is_valid_person_name, to_money
+from utils import clean, is_effective_waive_reason, is_valid_person_name, std_coverage, to_money
 from .contracts import (
     CheckResult,
     CheckStatus,
@@ -352,16 +352,23 @@ class UnderwritingValidator:
                 notes_str = " ".join(str(n) for n in (emp.notes or [])).lower()
                 cov_raw_str = clean(getattr(emp, "cov_raw", "")).lower()
                 plan_str = clean(getattr(emp, "plan", "")).lower()
-                w_reason = clean(getattr(emp, "waive_reason", "")).lower()
+                w_reason = clean(getattr(emp, "waive_reason", ""))
+                has_effective_waiver = is_effective_waive_reason(
+                    w_reason,
+                    coverage=cov,
+                    cov_raw=getattr(emp, "cov_raw", ""),
+                    plan=getattr(emp, "plan", ""),
+                )
+                cov_raw_is_active = std_coverage(getattr(emp, "cov_raw", "")) in ("EE", "ES", "EC", "FAM")
 
                 # Dynamic evidence for waived status
                 has_waiver_ev = bool(
-                    w_reason or
+                    has_effective_waiver or
                     cov_raw_str in ("w", "wo", "waive", "waived", "waiver", "opt out", "opted out") or
                     any(k in cov_raw_str for k in ("waived", "wo", "waiver", "opt out", "opted out")) or
                     plan_str in ("w", "waive", "waived", "waiver") or
                     any(k in plan_str for k in ("waived", "waiver", "opt out", "opted out")) or
-                    "waived" in notes_str or "opt out" in notes_str
+                    (not cov_raw_is_active and (bool(re.search(r"(?<!not\s)\bwaived\b", notes_str)) or "opt out" in notes_str))
                 )
 
                 # Dynamic evidence for waiting period status
@@ -430,13 +437,24 @@ class UnderwritingValidator:
             # Check for waived dependents inappropriately categorized as active medical
             for dep in getattr(census, "dependents", []):
                 d_cov = clean(getattr(dep, "cov_raw", "")).lower()
+                emp_ref = getattr(dep, "employee", None)
                 dep_waived = bool(
-                    getattr(dep, "waive_reason", "") or
+                    is_effective_waive_reason(
+                        getattr(dep, "waive_reason", ""),
+                        coverage=getattr(dep, "coverage", ""),
+                        cov_raw=getattr(dep, "cov_raw", ""),
+                        plan=getattr(dep, "plan", ""),
+                    ) or
                     (getattr(dep, "coverage", "") and dep.coverage.upper() in ("WO", "RC", "NE", "WP")) or
                     any(k in d_cov for k in ("waived", "wo", "waiver", "opt out", "opted out")) or
-                    (getattr(dep, "employee", None) and (
-                        getattr(dep.employee, "waive_reason", "") or
-                        (dep.employee.coverage and dep.employee.coverage.upper() in ("WO", "RC", "NE", "WP"))
+                    (emp_ref and (
+                        is_effective_waive_reason(
+                            getattr(emp_ref, "waive_reason", ""),
+                            coverage=getattr(emp_ref, "coverage", ""),
+                            cov_raw=getattr(emp_ref, "cov_raw", ""),
+                            plan=getattr(emp_ref, "plan", ""),
+                        ) or
+                        (emp_ref.coverage and emp_ref.coverage.upper() in ("WO", "RC", "NE", "WP"))
                     ))
                 )
                 if dep_waived and getattr(dep, "disposition", "") == "INCLUDE_ACTIVE_MEDICAL":
@@ -630,14 +648,61 @@ class UnderwritingValidator:
                 ))
 
             # Gate C: Dependent Disposition & Medical-Only Population Check
+            from utils import norm_key as _nk_val
+            _COV_TIER_REL_CODES = {
+                "es", "ec", "fam", "ef", "wo", "wp", "ne", "rc",
+                "employeeonly", "employeespouse", "employeeandspouse", "employeeplusspouse",
+                "employeechild", "employeechildren", "employeeandchild", "employeeandchildren",
+                "employeepluschild", "employeepluschildren", "employeefamily", "employeefam",
+                "family", "waived", "waive", "waitingperiod", "noteligible", "refused",
+            }
+            _EMP_REL_HEADS = {"ee", "e", "emp", "employee", "self", "subscriber", "sub", "primary"}
+
+            def _is_misclassified_emp_rel(raw_rel: str) -> bool:
+                rk = _nk_val(raw_rel)
+                if rk in _COV_TIER_REL_CODES:
+                    return True
+                head = re.split(r"\s*[\(\[\-–—:;]", (raw_rel or "").strip().lower(), maxsplit=1)[0].strip()
+                return head in _EMP_REL_HEADS
+
             non_med_dep_leaks = []
+            false_non_med_exclusions = []
             stale_sub_links = []
             for dep in census.dependents:
                 assocs = getattr(dep, "coverage_associations", []) or []
                 if assocs and all(not a.get("is_medical", True) for a in assocs):
                     non_med_dep_leaks.append(f"{dep.display}")
+                if _is_misclassified_emp_rel(getattr(dep, "rel_raw", "")):
+                    false_non_med_exclusions.append(f"{dep.display} (rel_raw={dep.rel_raw!r} treated as dependent)")
                 if dep.employee and dep.employee.row_no and getattr(dep, "sub_row", None) not in (None, dep.employee.row_no):
                     stale_sub_links.append(f"{dep.display} (sub_row={getattr(dep, 'sub_row', None)} vs emp.row_no={dep.employee.row_no})")
+
+            # Guard against false EXCLUDE_NON_MEDICAL drops and misclassified unassigned_dependents:
+            # an employee with a coverage tier code or Employee-prose string in Relationship,
+            # or a strictly medical dependent dropped off an unrelated EE subscriber.
+            emps_by_rid = {getattr(e, "record_id", ""): e for e in getattr(census, "employees", []) if getattr(e, "record_id", "")}
+            for un_dep in getattr(census, "unassigned_dependents", []) or []:
+                if _is_misclassified_emp_rel(getattr(un_dep, "rel_raw", "")):
+                    false_non_med_exclusions.append(f"{un_dep.display} (rel_raw={un_dep.rel_raw!r} stuck in unassigned_dependents)")
+            for ex_dep in getattr(census, "excluded_dependents", []) or []:
+                ex_disp = str(getattr(ex_dep, "disposition", "") or "")
+                if _is_misclassified_emp_rel(getattr(ex_dep, "rel_raw", "")):
+                    false_non_med_exclusions.append(f"{ex_dep.display} (rel_raw={ex_dep.rel_raw!r} dropped as {ex_disp})")
+                    continue
+                if ex_disp == "EXCLUDE_NON_MEDICAL":
+                    assocs = getattr(ex_dep, "coverage_associations", []) or []
+                    only_medical_assocs = bool(assocs) and all(a.get("is_medical", False) for a in assocs)
+                    ex_cov = (getattr(ex_dep, "coverage", "") or "").strip().upper()
+                    sub_obj = getattr(ex_dep, "employee", None) or emps_by_rid.get(getattr(ex_dep, "subscriber_id", ""))
+                    if only_medical_assocs and ex_cov in ("ES", "EC", "FAM", "EF") and sub_obj is not None:
+                        sub_last = (getattr(sub_obj, "last", "") or "").strip().lower()
+                        dep_last = (getattr(ex_dep, "last", "") or "").strip().lower()
+                        sub_zip = (getattr(sub_obj, "zip", "") or "")[:5]
+                        dep_zip = (getattr(ex_dep, "zip", "") or "")[:5]
+                        if sub_last and dep_last and sub_last != dep_last and sub_zip and dep_zip and sub_zip != dep_zip:
+                            false_non_med_exclusions.append(
+                                f"{ex_dep.display} (medical {ex_cov} dropped off unrelated subscriber {sub_obj.display})"
+                            )
 
             if non_med_dep_leaks:
                 checks.append(CheckResult(
@@ -657,6 +722,25 @@ class UnderwritingValidator:
                     expected_state="EXCLUDE_NON_MEDICAL_ONLY dependents excluded from active medical rows",
                     observed_state=f"Leaked: {non_med_dep_leaks[:3]}",
                     allowed_actions=[RepairAction.FILTER_NON_MEDICAL_DEPENDENTS],
+                ))
+            elif false_non_med_exclusions:
+                checks.append(CheckResult(
+                    rule_id="RULE_09_DEPENDENT_DISPOSITION",
+                    section="9.2",
+                    name="Dependent Medical-Only Disposition Check",
+                    status=CheckStatus.FAIL,
+                    reason=f"Misclassified employee/medical dependent falsely excluded as non-medical: {false_non_med_exclusions[:4]}",
+                ))
+                issues.append(Issue(
+                    issue_id="ISSUE_FALSE_NON_MEDICAL_EXCLUSION",
+                    rule_id="RULE_09_DEPENDENT_DISPOSITION",
+                    target_ref="census.excluded_dependents",
+                    issue_type=IssueType.BUSINESS_RULE_MISAPPLIED,
+                    severity=IssueSeverity.CRITICAL,
+                    earliest_stage=EarliestStage.NORMALIZATION,
+                    expected_state="Employees with coverage codes in Relationship and active medical dependents must not be dropped as EXCLUDE_NON_MEDICAL",
+                    observed_state=f"Falsely excluded: {false_non_med_exclusions[:4]}",
+                    allowed_actions=[RepairAction.REPAIR_LINKAGE_OR_NORMALIZATION],
                 ))
             else:
                 checks.append(CheckResult(
@@ -1623,13 +1707,34 @@ class UnderwritingValidator:
             missing_unreconciled = max(0, src_emp - out_emp - pt_excluded - dup_emp)
             has_unreconciled_note = bool(findings and any("Census totals do not reconcile" in str(n) for n in getattr(findings, "notes", [])))
 
-            if missing_unreconciled > 0 and has_unreconciled_note:
+            # Also catch coverage-code or Employee-prose rows miscounted into excluded_dependents or unassigned_dependents
+            from utils import norm_key as _nk_cons
+            _cov_rel_codes = {
+                "es", "ec", "fam", "ef", "wo", "wp", "ne", "rc",
+                "employeeonly", "employeespouse", "employeechild", "employeechildren", "employeefamily", "family",
+            }
+            _emp_rel_heads = {"ee", "e", "emp", "employee", "self", "subscriber", "sub", "primary"}
+            _misclassified_ex = [
+                ex for ex in (
+                    list(getattr(census, "excluded_dependents", []) or [])
+                    + list(getattr(census, "unassigned_dependents", []) or [])
+                )
+                if _nk_cons(getattr(ex, "rel_raw", "")) in _cov_rel_codes
+                or re.split(r"\s*[\(\[\-–—:;]", (getattr(ex, "rel_raw", "") or "").strip().lower(), maxsplit=1)[0].strip() in _emp_rel_heads
+            ]
+
+            if (missing_unreconciled > 0 and has_unreconciled_note) or _misclassified_ex:
+                fail_reason = (
+                    f"Misclassified employee(s) dropped as excluded dependent(s): {[p.display for p in _misclassified_ex]}"
+                    if _misclassified_ex
+                    else f"Census headcount does not reconcile: {src_emp} source != {out_emp} output + {pt_excluded} PT excluded ({missing_unreconciled} unreconciled)"
+                )
                 checks.append(CheckResult(
                     rule_id="RULE_06_CENSUS_CONSERVATION",
                     section="6.0",
                     name="Census Headcount Conservation Check",
                     status=CheckStatus.FAIL,
-                    reason=f"Census headcount does not reconcile: {src_emp} source != {out_emp} output + {pt_excluded} PT excluded ({missing_unreconciled} unreconciled)",
+                    reason=fail_reason,
                 ))
                 issues.append(Issue(
                     issue_id="ISSUE_CENSUS_HEADCOUNT_UNRECONCILED",
@@ -1639,8 +1744,8 @@ class UnderwritingValidator:
                     severity=IssueSeverity.CRITICAL,
                     earliest_stage=EarliestStage.NORMALIZATION,
                     expected_state="Source employees must fully reconcile to output plus excluded/duplicates",
-                    observed_state=f"{missing_unreconciled} employees unreconciled between source and output",
-                    allowed_actions=[RepairAction.RECALCULATE_DISPOSITIONS],
+                    observed_state=fail_reason,
+                    allowed_actions=[RepairAction.REPAIR_LINKAGE_OR_NORMALIZATION],
                 ))
             else:
                 checks.append(CheckResult(

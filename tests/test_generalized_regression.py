@@ -308,16 +308,18 @@ def test_multi_benefit_medical_only_isolation_and_idempotent_comparison():
     r29 = next((c for c in val_report.checks if c.rule_id == "RULE_29_INVOICE_PRESENCE_FALSE_POSITIVE"), None)
     assert r29 is not None and r29.status == CheckStatus.PASS
 
-    # E. Verify RAPT layout dynamic inspection normalizes 'REI Sales Person' -> 'DHR Sales Person'
-    # and resolves merged label ranges (e.g. F2:G2 -> H2 for SIC) without MergedCell read-only errors
+    # E. Verify RAPT layout dynamic inspection resolves approved Row 20/21 layout, merged label ranges
+    # (e.g. F2:G2 -> H2 for SIC, F14:G14 -> H14 for Decision HR Sales Person), and R20:Z20 comparison cols
+    # without MergedCell read-only errors
     from workbook_writer import write_census_sheet
     wb = openpyxl.load_workbook(C.RAPT_TEMPLATE_PATH)
-    ws = wb.active
+    ws = wb[C.RAPT_CENSUS_SHEET]
     cells, hdr_row, first_data_row, comp_start_col, tc = _inspect_rapt_layout(ws)
-    assert ws["G10"].value == "DHR Sales Person"
+    assert hdr_row == C.HEADER_ROW == 20
+    assert first_data_row == C.FIRST_DATA_ROW == 21
     assert cells["sic"] == "H2"
-    assert cells["sales_person"] == "H10"
-    assert comp_start_col == 13
+    assert cells["sales_person"] == "H14"
+    assert comp_start_col == C.COMPARISON_START_COL == 18
     prospect.sic = "7382"
     prospect.address = "6457 Hazeltine National Dr, Suite 110"
     prospect.city_state_zip = "Orlando, FL 32822"

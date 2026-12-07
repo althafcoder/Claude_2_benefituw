@@ -25,10 +25,10 @@
     "status": "PASS"
   },
   "created_at": "2026-10-28T15:50:29.105085",
-  "updated_at": "2026-11-23T18:29:24.247293",
+  "updated_at": "2026-12-07T16:12:04.980508",
   "compatibility": {
     "instruction_hashes": [
-      "289f0ceb8d8c4f101588f895ff15dfa06bed691c45927beb1ae3e149ca23df49"
+      "2a6a52b7874fb5faefd3b1a25603097723587b81c239fc2cdc3c8eed3421ad81"
     ],
     "template_hashes": [],
     "parser_versions": [
@@ -102,11 +102,11 @@
       "RULE_09_DEPENDENT_DISPOSITION"
     ],
     "promotion_eligible": true,
-    "last_verified_at": "2026-11-23T18:29:24.210791"
+    "last_verified_at": "2026-12-07T16:12:04.942430"
   },
   "promotion": {
     "mode": "auto_allowlisted",
-    "decision_ref": "verified_20261123_182924",
+    "decision_ref": "verified_20261207_161204",
     "reason": "Validated against Section 6 execution gates and Section 7 regression suite"
   },
   "usage": {

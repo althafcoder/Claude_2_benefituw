@@ -358,7 +358,6 @@ def run_agent_intake_plan(
     from llm_client import (
         _STAGE_CHECKLISTS,
         get_instruction_doc_name,
-        get_official_instructions,
         get_scoped_instructions,
         get_system_prompt,
         set_current_tracking,
@@ -423,7 +422,7 @@ def run_agent_intake_plan(
             log.debug("Agent intake cache lookup skipped: %s", _ce)
 
     base_system_prompt = (
-        f"{get_system_prompt()}\n\nOFFICIAL INSTRUCTIONS ({doc_name}):\n{get_official_instructions()}"
+        f"{get_system_prompt()}\n\nSCOPED OFFICIAL INSTRUCTIONS [blueprint] ({doc_name}):\n{get_scoped_instructions('blueprint')}"
         if use_shared_sys_cache
         else get_system_prompt()
     )
@@ -448,7 +447,7 @@ INSTRUCTIONS:
 2. Pay special attention to:
    - PEO status: "Current PEO: NA" / "N/A" / "None" / "Direct" means `is_peo: false`, `peo_name: ""`.
    - Proposed Effective Date vs. Current Renewal Date: do NOT put Renewal Date into `effective_date` if Proposed Effective Date is unstated.
-   - Exact 0-based `header_row` and `column_mappings` for every census sheet (including unusual names like `Class`, `Employment Status`, `Residential Zip Code`, `Enrollee`, coded `1/0` columns).
+   - Exact 0-based `header_row` and `column_mappings` for every census sheet (including unusual names like `Class`, `Employment Status`, `Residential Zip Code`, `Enrollee`, coded `1/0` columns). Only map a column to `waive_reason` when its non-blank values strictly represent waiver/decline reasons on non-enrolled rows — do NOT map a mixed coverage-source or Yes/No column (e.g. `Insured by others` holding the employer's own name/acronym or `No` on actively enrolled rows) to `waive_reason`.
    - Multi-benefit invoices: extract printed medical current charges, adjustments, and Total Amount Due.
    - `agent_clarifications`: include concrete broker questions grounded in the files (e.g., Benefits Booklet ≠ carrier SBC, SP=Y without spouse row, plan benefit inconsistencies, missing effective date).
    - `excluded_employees`: use `run_python` to compute the EXACT list of employees who must be excluded (test/placeholder rows, Terminated/Inactive non-COBRA employees, Part-Time/Seasonal/Per-Diem/Contractor employees, or employees absent from the authoritative active roster and not on the invoice).
@@ -628,7 +627,6 @@ def run_tool_based_workbook_audit(
     from llm_client import (
         _STAGE_CHECKLISTS,
         get_instruction_doc_name,
-        get_official_instructions,
         get_scoped_instructions,
         get_system_prompt,
         set_current_tracking,
@@ -715,7 +713,7 @@ DELIVERABLE SNAPSHOT & SOURCE GROUND TRUTH:
     submitted_raw: Optional[dict[str, Any]] = None
 
     base_sys_aud = (
-        f"{get_system_prompt()}\n\nOFFICIAL INSTRUCTIONS ({doc_name}):\n{get_official_instructions()}"
+        f"{get_system_prompt()}\n\nSCOPED OFFICIAL INSTRUCTIONS [audit] ({doc_name}):\n{get_scoped_instructions('audit')}"
         if use_shared_sys_cache
         else get_system_prompt()
     )

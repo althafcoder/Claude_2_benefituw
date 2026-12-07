@@ -1,16 +1,40 @@
-pandas>=2.0
-openpyxl>=3.1
-python-calamine>=0.2.0    # resilient, fast excel reader (immune to openpyxl XML bugs)
-python-docx>=1.1
-pdfplumber>=0.11
-python-dateutil>=2.8
-xlrd>=2.0.1            # legacy .xls (falls back to LibreOffice if missing)
-paddlepaddle==2.6.2
-paddleocr>=2.7.0,<=2.8.1
-pdf2image>=1.17        # needs poppler installed
-fastapi>=0.110         # optional: backend/api.py
-uvicorn>=0.29          # optional: backend/api.py
-python-multipart>=0.0.9
-anthropic>=0.25.0      # Anthropic Claude model support
-python-dotenv>=1.0     # Load .env variables
-msoffcrypto-tool>=5.4.0 # password-protected file decryption (Section 6.1)
+# ==============================================================================
+# Census Comparison Agent - Python Requirements
+# Tested on: Python 3.11 (recommended for paddlepaddle==2.6.2 wheel support)
+# System dependencies:
+#   - Poppler on PATH (required by pdf2image for scanned PDF OCR)
+#   - LibreOffice / soffice (optional fallback for legacy .xls / exotic .ods)
+# ==============================================================================
+
+# Core Data & Spreadsheets (.xlsx, .xlsm, .xls, .ods, .csv)
+numpy>=1.26.0,<2.0          # MUST stay <2.0 for paddlepaddle==2.6.2 ABI compatibility
+pandas>=2.2.0               # tested on 3.0.6
+openpyxl>=3.1.2             # tested on 3.1.5
+python-calamine>=0.3.0      # resilient fast reader for .xlsx/.xlsm/.xls/.ods (tested on 0.9.0)
+xlrd>=2.0.1                 # legacy .xls support (tested on 2.0.2)
+python-dateutil>=2.8.2      # tested on 2.9.0.post0
+
+# Documents, PDFs, AcroForm & Encryption
+python-docx>=1.1.0          # tested on 1.2.0
+pdfplumber>=0.11.0          # tested on 0.11.10
+pypdf>=5.0.0                # interactive AcroForm fillable PDF fields (tested on 6.21.2)
+msoffcrypto-tool>=5.4.0     # password-protected Office file decryption (tested on 6.0.0)
+
+# Scanned PDF OCR
+paddlepaddle==2.6.2         # exact tested version (requires numpy<2.0, Python <=3.12)
+paddleocr>=2.7.0,<=2.8.1    # tested on 2.8.1
+pdf2image>=1.17.0           # requires Poppler installed on PATH (tested on 1.17.0)
+
+# LLM & Configuration
+anthropic>=0.49.0           # Claude API + prompt caching + tool use (tested on 1.17.0)
+python-dotenv>=1.0.0        # loads .env variables (tested on 1.2.4)
+
+# Web Server & API (run_server.py / backend/api.py)
+fastapi>=0.110.0            # tested on 0.156.4
+uvicorn>=0.29.0             # tested on 0.54.0
+pydantic>=2.6.0,<3.0        # tested on 2.14.1
+python-multipart>=0.0.9     # file upload support (tested on 0.0.32)
+httpx>=0.27.0               # HTTP client & FastAPI TestClient (tested on 0.28.1)
+
+# Automated Verification
+pytest>=8.0.0               # rule & golden-regression test suite (tested on 9.1.1)

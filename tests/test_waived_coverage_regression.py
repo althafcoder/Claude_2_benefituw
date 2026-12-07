@@ -172,80 +172,96 @@ def test_geiger_dependents_and_workbook_dependent_blanking():
 
     # 1. Test Marsh Sheet Formatting
     wb_marsh = openpyxl.load_workbook(C.MARSH_TEMPLATE_PATH)
-    ws_marsh = wb_marsh["Group Info + Census"]
+    ws_marsh = wb_marsh[C.MARSH_CENSUS_SHEET]
     write_marsh_sheet(ws_marsh, census, Prospect(company="Balcomb & Green PC"), results)
+    m_layout = C.resolve_template_layout(wb_marsh, "MARSH")
+    mc = m_layout["census_cols"]
+    mcc = m_layout["comp_cols"]
+    m_row = m_layout["first_data_row"]
 
     # Row 14: Christopher Geiger (EE)
-    assert ws_marsh.cell(14, 2).value == "Christopher"
-    assert ws_marsh.cell(14, 7).value == "EE"
-    assert ws_marsh.cell(14, 8).value == "EC"
-    assert ws_marsh.cell(14, 9).value == "N"
-    assert ws_marsh.cell(14, 10).value == "UHC HSA 3500/80% SILVER"
+    assert ws_marsh.cell(m_row, mc["first"]).value == "Christopher"
+    assert ws_marsh.cell(m_row, mc["relationship"]).value == "EE"
+    assert ws_marsh.cell(m_row, mc["coverage"]).value == "EC"
+    assert ws_marsh.cell(m_row, mc["cobra"]).value == "N"
+    assert ws_marsh.cell(m_row, mc["plan"]).value == "UHC HSA 3500/80% SILVER"
 
-    # Row 15: Cole Geiger (CH - dependent row: carries subscriber EC/N/Plan in Marsh Cols H-J; comparison blank except 'Dependent')
-    assert ws_marsh.cell(15, 2).value == "Cole"
-    assert ws_marsh.cell(15, 7).value == "CH"
-    assert ws_marsh.cell(15, 8).value == "EC"
-    assert ws_marsh.cell(15, 9).value == "N"
-    assert ws_marsh.cell(15, 10).value == "UHC HSA 3500/80% SILVER"
-    # All comparison and discrepancy/notes columns MUST be None except Col 20 (Comparison Result) = 'Dependent'
-    for col_idx in list(range(11, 20)) + [21]:
-        assert ws_marsh.cell(15, col_idx).value is None
-    assert ws_marsh.cell(15, 20).value == "Dependent"
+    # Row 15: Cole Geiger (CH - dependent row: carries subscriber EC/N/Plan in Marsh Cols H-J; comparison blank except Result='Dependent')
+    assert ws_marsh.cell(m_row + 1, mc["first"]).value == "Cole"
+    assert ws_marsh.cell(m_row + 1, mc["relationship"]).value == "CH"
+    assert ws_marsh.cell(m_row + 1, mc["coverage"]).value == "EC"
+    assert ws_marsh.cell(m_row + 1, mc["cobra"]).value == "N"
+    assert ws_marsh.cell(m_row + 1, mc["plan"]).value == "UHC HSA 3500/80% SILVER"
+    res_col_m = mcc["result"]
+    for col_idx in mcc.values():
+        if col_idx == res_col_m:
+            assert ws_marsh.cell(m_row + 1, col_idx).value == "Dependent"
+        else:
+            assert ws_marsh.cell(m_row + 1, col_idx).value is None
 
     # Row 16: Amelia Geiger (CH - dependent row)
-    assert ws_marsh.cell(16, 2).value == "Amelia"
-    assert ws_marsh.cell(16, 7).value == "CH"
-    assert ws_marsh.cell(16, 8).value == "EC"
-    assert ws_marsh.cell(16, 9).value == "N"
-    assert ws_marsh.cell(16, 10).value == "UHC HSA 3500/80% SILVER"
-    for col_idx in list(range(11, 20)) + [21]:
-        assert ws_marsh.cell(16, col_idx).value is None
-    assert ws_marsh.cell(16, 20).value == "Dependent"
+    assert ws_marsh.cell(m_row + 2, mc["first"]).value == "Amelia"
+    assert ws_marsh.cell(m_row + 2, mc["relationship"]).value == "CH"
+    assert ws_marsh.cell(m_row + 2, mc["coverage"]).value == "EC"
+    assert ws_marsh.cell(m_row + 2, mc["cobra"]).value == "N"
+    assert ws_marsh.cell(m_row + 2, mc["plan"]).value == "UHC HSA 3500/80% SILVER"
+    for col_idx in mcc.values():
+        if col_idx == res_col_m:
+            assert ws_marsh.cell(m_row + 2, col_idx).value == "Dependent"
+        else:
+            assert ws_marsh.cell(m_row + 2, col_idx).value is None
 
     # Row 17: Scott Grosscup (Waived EE)
-    assert ws_marsh.cell(17, 2).value == "Scott"
-    assert ws_marsh.cell(17, 7).value == "EE"
-    assert ws_marsh.cell(17, 8).value == "WO"
-    assert ws_marsh.cell(17, 10).value is None
+    assert ws_marsh.cell(m_row + 3, mc["first"]).value == "Scott"
+    assert ws_marsh.cell(m_row + 3, mc["relationship"]).value == "EE"
+    assert ws_marsh.cell(m_row + 3, mc["coverage"]).value == "WO"
+    assert ws_marsh.cell(m_row + 3, mc["plan"]).value is None
 
-    # 2. Test RAPT Sheet Formatting
-    wb_rapt = openpyxl.load_workbook(C.TEMPLATE_PATH)
-    ws_rapt = wb_rapt["Sheet1"]
+    # 2. Test RAPT Sheet Formatting (approved Census Sheet, Row 20/21, R20:Z20)
+    wb_rapt = openpyxl.load_workbook(C.RAPT_TEMPLATE_PATH)
+    ws_rapt = wb_rapt[C.RAPT_CENSUS_SHEET]
     write_census_sheet(ws_rapt, census, Prospect(company="Balcomb & Green PC"), results)
+    r_layout = C.resolve_template_layout(wb_rapt, "RAPT")
+    tc = r_layout["census_cols"]
+    rcc = r_layout["comp_cols"]
+    r_row = r_layout["first_data_row"]
+    res_col_r = rcc["result"]
 
-    # Row 15: Christopher Geiger (EE)
-    tc = C.TEMPLATE_COLS
-    assert ws_rapt.cell(15, tc["first"]).value == "Christopher"
-    assert ws_rapt.cell(15, tc["relationship"]).value == "EE"
-    assert ws_rapt.cell(15, tc["coverage"]).value == "EC"
-    assert ws_rapt.cell(15, tc["cobra"]).value == "N"
-    assert ws_rapt.cell(15, tc["plan"]).value == "UHC HSA 3500/80% SILVER"
-    assert ws_rapt.cell(15, tc["premium"]).value == 3157.74
+    # First data row (21): Christopher Geiger (EE)
+    assert ws_rapt.cell(r_row, tc["first"]).value == "Christopher"
+    assert ws_rapt.cell(r_row, tc["relationship"]).value == "EE"
+    assert ws_rapt.cell(r_row, tc["coverage"]).value == "EC"
+    assert ws_rapt.cell(r_row, tc["cobra"]).value == "N"
+    assert ws_rapt.cell(r_row, tc["plan"]).value == "UHC HSA 3500/80% SILVER"
+    assert ws_rapt.cell(r_row, tc["premium"]).value == 3157.74
 
-    # Row 16: Cole Geiger (CH - dependent row)
-    assert ws_rapt.cell(16, tc["first"]).value == "Cole"
-    assert ws_rapt.cell(16, tc["relationship"]).value == "CH"
-    assert ws_rapt.cell(16, tc["dep_of"]).value == 1    # Points to Geiger Row 1
-    assert ws_rapt.cell(16, tc["coverage"]).value is None
-    assert ws_rapt.cell(16, tc["cobra"]).value is None
-    assert ws_rapt.cell(16, tc["plan"]).value is None
-    assert ws_rapt.cell(16, tc["premium"]).value is None
-    for col_idx in list(range(13, 20)) + [21]:
-        assert ws_rapt.cell(16, col_idx).value is None
-    assert ws_rapt.cell(16, 20).value == "Dependent"
+    # Row 22: Cole Geiger (CH - dependent row: Section 8.5 carries household coverage & cobra N, plan/premium blank)
+    assert ws_rapt.cell(r_row + 1, tc["first"]).value == "Cole"
+    assert ws_rapt.cell(r_row + 1, tc["relationship"]).value == "CH"
+    assert ws_rapt.cell(r_row + 1, tc["dep_of"]).value == 1    # Points to Geiger Row 1
+    assert ws_rapt.cell(r_row + 1, tc["coverage"]).value == "EC"
+    assert ws_rapt.cell(r_row + 1, tc["cobra"]).value == "N"
+    assert ws_rapt.cell(r_row + 1, tc["plan"]).value is None
+    assert ws_rapt.cell(r_row + 1, tc["premium"]).value is None
+    for col_idx in rcc.values():
+        if col_idx == res_col_r:
+            assert ws_rapt.cell(r_row + 1, col_idx).value == "Dependent"
+        else:
+            assert ws_rapt.cell(r_row + 1, col_idx).value is None
 
-    # Row 17: Amelia Geiger (CH - dependent row)
-    assert ws_rapt.cell(17, tc["first"]).value == "Amelia"
-    assert ws_rapt.cell(17, tc["relationship"]).value == "CH"
-    assert ws_rapt.cell(17, tc["dep_of"]).value == 1    # Points to Geiger Row 1
-    assert ws_rapt.cell(17, tc["coverage"]).value is None
-    assert ws_rapt.cell(17, tc["cobra"]).value is None
-    assert ws_rapt.cell(17, tc["plan"]).value is None
-    assert ws_rapt.cell(17, tc["premium"]).value is None
-    for col_idx in list(range(13, 20)) + [21]:
-        assert ws_rapt.cell(17, col_idx).value is None
-    assert ws_rapt.cell(17, 20).value == "Dependent"
+    # Row 23: Amelia Geiger (CH - dependent row)
+    assert ws_rapt.cell(r_row + 2, tc["first"]).value == "Amelia"
+    assert ws_rapt.cell(r_row + 2, tc["relationship"]).value == "CH"
+    assert ws_rapt.cell(r_row + 2, tc["dep_of"]).value == 1    # Points to Geiger Row 1
+    assert ws_rapt.cell(r_row + 2, tc["coverage"]).value == "EC"
+    assert ws_rapt.cell(r_row + 2, tc["cobra"]).value == "N"
+    assert ws_rapt.cell(r_row + 2, tc["plan"]).value is None
+    assert ws_rapt.cell(r_row + 2, tc["premium"]).value is None
+    for col_idx in rcc.values():
+        if col_idx == res_col_r:
+            assert ws_rapt.cell(r_row + 2, col_idx).value == "Dependent"
+        else:
+            assert ws_rapt.cell(r_row + 2, col_idx).value is None
 
 
 def test_learning_engine_wo_and_wp_validation_and_threshold():
@@ -515,3 +531,141 @@ def test_millard_first_name_recovery_and_wp_learning_engine_repair():
     assert "Current medical invoice or Benefit Enrollment Register was not provided" in email_text
     assert "Millard: First name is missing or illegible in the uploaded census. Please provide the employee's full legal name." in email_text
     assert "Millard: No medical election is on file. Please confirm whether" in email_text
+
+
+def test_is_effective_waive_reason_dynamic_guards():
+    """Verify dynamic waiver-reason validation rejects negative/non-waiver tokens and
+    employer/insurer indicators on rows with explicit active medical tiers or plans."""
+    from utils import is_effective_waive_reason
+
+    # Negative / non-waiver indicator values must never be treated as waivers
+    for neg in ("", "no", "No", "N", "false", "0", "none", "N/A", "Not Waived", "Enrolled", "Active"):
+        assert is_effective_waive_reason(neg) is False
+
+    # Non-waiver value (e.g. employer acronym or carrier name) alongside explicit active tier -> NOT waived
+    assert is_effective_waive_reason("ACME", coverage="EE", cov_raw="Employee only") is False
+    assert is_effective_waive_reason("Employer Plan", coverage="FAM", cov_raw="Employee + Family") is False
+    assert is_effective_waive_reason("BlueCross", coverage="EC", cov_raw="Employee + Child") is False
+    assert is_effective_waive_reason("Employer", coverage="EE", cov_raw="", plan="PPO 1500") is False
+
+    # Genuine waiver reasons on blank or waived rows -> effective waiver
+    assert is_effective_waive_reason("Medicaid", coverage="", cov_raw="") is True
+    assert is_effective_waive_reason("Veteran", coverage="", cov_raw="") is True
+    assert is_effective_waive_reason("yes", coverage="", cov_raw="") is True
+    assert is_effective_waive_reason("Spousal", coverage="EE", cov_raw="") is True
+    assert is_effective_waive_reason("Waive", coverage="WO", cov_raw="W") is True
+    assert is_effective_waive_reason("Enrolled in non-medical benefits only (waived medical)", coverage="EE", cov_raw="Employee only") is True
+
+
+def test_mixed_coverage_source_column_does_not_overwrite_active_enrollment_or_drop_dependents():
+    """Verify that when a mixed coverage-source column (e.g. 'Insured by others' holding employer
+    acronym on enrolled rows, Medicaid/yes on waived rows, and 'no' on unconfirmed rows) is mapped
+    to waive_reason alongside an explicit coverage tier column:
+      - Actively enrolled subscribers keep their active medical tiers (EE/FAM/EC) and active dependents
+      - Waived employees with blank coverage + genuine waiver values ('yes'/'Medicaid'/'Veteran') resolve to WO
+      - Employees with 'no' and blank coverage are not falsely assigned waive_reason='no'
+      - Learning Engine validator & repair preserve active subscribers and dependents (no false WO overwrite).
+    """
+    from submission_blueprint import BlueprintCensusSchema
+    from census_builder import refine_non_enrolled_statuses
+    from models import InvoiceDoc
+    from learning_engine.validator import UnderwritingValidator
+    from learning_engine.repair import RepairEngine
+    from learning_engine.contracts import CheckStatus
+
+    df = pd.DataFrame([
+        ["Last Name", "First Name", "Date of Birth", "Gender", "Zip Code",
+         "Relationship", "Insured by others", "Health Coverage Level", "Notes"],
+        ["Baez", "Arthur", "03/29/1977", "Male", "33461", "Subscriber", "AYR", "Employee only", ""],
+        ["Fix", "Alicia", "07/18/1974", "Female", "02796", "Self", "yes", "", "*Insured by other employer"],
+        ["Gonzales", "Jordan", "12/27/1990", "Male", "33435", "Self", "no", "", "Interested if priced right"],
+        ["Hynes", "Kevin", "10/01/1957", "Male", "33470", "Self", "Medicaid", "", ""],
+        ["Reid", "Paul", "05/28/1974", "Male", "33470", "Subscriber", "AYR", "Employee + Family", ""],
+        ["Reid", "Helena", "05/17/1970", "Female", "33470", "Spouse", "", "Employee + Family", ""],
+        ["Reid", "James", "03/17/2008", "Male", "33470", "Dependent Child", "", "Employee + Family", ""],
+        ["Rivera", "Sergio", "11/07/1962", "Male", "33405", "Self", "Veteran", "", ""],
+        ["Stewart", "Kathleen", "09/09/1964", "Female", "33418", "Subscriber", "AYR", "Employee + Child", ""],
+        ["Hiemstra", "Haille", "10/02/2004", "Female", "33418", "Dependent Child", "", "Employee + Family", ""],
+    ])
+
+    t = RawTable(name="1", df=df)
+    doc = RawDoc(path=Path("Employer_Census.xlsx"), ext=".xlsx", tables=[t])
+
+    bp_schema = BlueprintCensusSchema(
+        file_name=doc.name,
+        sheet_name="1",
+        header_row=0,
+        is_census_table=True,
+        columns={
+            "last_name": 0, "first_name": 1, "dob": 2, "gender": 3,
+            "zip": 4, "relationship": 5, "waive_reason": 6, "coverage": 7,
+        },
+        value_maps={},
+    )
+
+    class _FakeBP:
+        def census_schema_for(self, fn, sn):
+            return bp_schema
+
+    census, meta = build_census([doc], blueprint=_FakeBP())
+    refine_non_enrolled_statuses(census, docs=[doc])
+
+    by_last = {e.last: e for e in census.employees}
+    assert by_last["Baez"].coverage == "EE"
+    assert by_last["Baez"].waive_reason == ""
+    assert by_last["Reid"].coverage == "FAM"
+    assert by_last["Reid"].waive_reason == ""
+    assert len(by_last["Reid"].dependents) == 2
+    assert by_last["Stewart"].coverage == "EC"
+    assert by_last["Stewart"].waive_reason == ""
+    assert len(by_last["Stewart"].dependents) == 1
+    assert len(census.dependents) == 3
+    assert len(census.excluded_dependents) == 0
+
+    # Genuine waived rows remain WO
+    assert by_last["Fix"].coverage == "WO"
+    assert by_last["Hynes"].coverage == "WO"
+    assert by_last["Rivera"].coverage == "WO"
+    # 'no' is not treated as a waiver reason
+    assert by_last["Gonzales"].waive_reason == ""
+
+    # Comparison against invoice must produce Match / Tier mismatch, NOT Eligibility Conflict
+    invs = [
+        InvoiceRecord(first="ARTHUR", last="BAEZ", raw_name="BAEZ, ARTHUR", plan="ESSENTIAL PL 18903-R8", tier="EE", premium=689.40, status="Active"),
+        InvoiceRecord(first="PAUL", last="REID", raw_name="REID, PAUL", plan="ESSENTIAL PL 18903-R8", tier="FAM", premium=2496.59, status="Active"),
+        InvoiceRecord(first="KATHI", last="STEWART", raw_name="STEWART, KATHI", plan="ESSENTIAL PL 18903-R8", tier="FAM", premium=1606.49, status="Active"),
+    ]
+    inv_doc = InvoiceDoc(path="Invoice.pdf", records=invs, current_charges=4792.48)
+    F = Findings()
+    results = run_comparison(census, invs, renewal=None, meta=meta, F=F, have_invoice=True, renewal_required=False)
+
+    assert results[id(by_last["Baez"])].result == "Match"
+    assert results[id(by_last["Reid"])].result == "Match"
+    assert "Tier" in results[id(by_last["Stewart"])].result
+    assert results[id(by_last["Stewart"])].result != "Eligibility Conflict"
+
+    # Learning Engine validation & waiver repair must NOT demote enrolled subscribers or drop dependents
+    prospect = Prospect(company="Employer Corp", state="FL")
+    routing = RoutingDecision(carrier="Florida Blue", state="FL", is_florida=True)
+    validator = UnderwritingValidator(instruction_hash="test_hash")
+    report = validator.validate_full_pipeline(
+        prospect=prospect, routing=routing, census=census, selected_invoices=[inv_doc],
+        renewal=None, ren_required=False, claims_required=False,
+        findings=F, results=results,
+        roles={"census": [Path("Employer_Census.xlsx")], "invoice": [Path("Invoice.pdf")]},
+    )
+    r21 = next(c for c in report.checks if c.rule_id == "RULE_21_STATUS_HANDLING")
+    r09 = next(c for c in report.checks if c.rule_id == "RULE_09_DEPENDENT_DISPOSITION")
+    assert r21.status == CheckStatus.PASS
+    assert r09.status == CheckStatus.PASS
+
+    # Explicitly invoking waiver repair even if stale non-waiver text were present must preserve active coverage
+    by_last["Baez"].waive_reason = "AYR"
+    repairer = RepairEngine()
+    repairer._reconcile_waived_coverage_and_dependents_in_state({
+        "census": census, "results": results, "findings": F, "invoices": invs,
+    })
+    assert by_last["Baez"].coverage == "EE"
+    assert by_last["Reid"].coverage == "FAM"
+    assert by_last["Stewart"].coverage == "EC"
+    assert len(census.dependents) == 3

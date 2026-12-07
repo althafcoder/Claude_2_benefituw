@@ -51,7 +51,7 @@ from router import (
 )
 from tracer import DiagnosticTracer
 from utils import sanitize_filename
-from workbook_auditor import audit_generated_deliverables
+from workbook_auditor import audit_generated_deliverables, run_saved_workbook_delivery_gate
 from workbook_writer import (
     save_marsh_workbook,
     save_rapt_workbook,
@@ -271,19 +271,39 @@ def run_pipeline(
 
     # When dedicated census spreadsheets exist (e.g. Wellfit Census 2026 or Employee Census 3),
     # reserve the multi-benefit enrollment report (BER) strictly for invoice-equivalent comparison (Section 11.1).
-    # Never add BER to census builder when dedicated census spreadsheets exist to prevent non-medical inflation.
+    # Exception: if the dedicated census spreadsheet(s) are employee-only (no dependent/relationship columns)
+    # while the BER/enrollment spreadsheet explicitly carries dependent columns (e.g. DEPENDENT NAME / DOB),
+    # keep the enrollment file in roles["census"] as well so medical dependents are never dropped.
     dedicated_censuses = [d for d in roles.get("census", []) if re.search(r"(census|roster)", d.name, re.I)]
     if dedicated_censuses:
+        _ded_has_deps = any(
+            bool({"dep_first", "dep_last", "dep_full", "dep_dob", "relationship"} & set(detect_header(t.df).columns))
+            or bool(getattr(detect_header(t.df), "wide_deps", None))
+            for cd in dedicated_censuses
+            for t in (getattr(cd, "tables", None) or [])
+            if detect_header(t.df)
+        )
         for cen_doc in list(roles.get("census", [])):
-            if re.search(r"(benefit.*enroll|enrollment(\s*report)?|\bber\b|benefit\s*election)", cen_doc.name, re.I):
+            if re.search(r"(benefit.*enroll|enrollment([\s_\-]*report)?|\bber\b|benefit[\s_\-]*election)", cen_doc.name, re.I):
                 if cen_doc not in roles.setdefault("invoice", []):
                     roles["invoice"].append(cen_doc)
-                roles["census"].remove(cen_doc)
-                log.info("      * Dedicated census files exist (%s); BER %s reserved for invoice-equivalent comparison",
-                         [d.name for d in dedicated_censuses], cen_doc.name)
+                _ber_has_deps = any(
+                    bool({"dep_first", "dep_last", "dep_full", "dep_dob"} & set(detect_header(t.df).columns))
+                    for t in (getattr(cen_doc, "tables", None) or [])
+                    if detect_header(t.df)
+                )
+                if _ber_has_deps and not _ded_has_deps:
+                    log.info(
+                        "      * Dedicated census files (%s) are employee-only; keeping BER %s in BOTH census (for medical dependents) and invoice",
+                        [d.name for d in dedicated_censuses], cen_doc.name,
+                    )
+                else:
+                    roles["census"].remove(cen_doc)
+                    log.info("      * Dedicated census files exist (%s); BER %s reserved for invoice-equivalent comparison",
+                             [d.name for d in dedicated_censuses], cen_doc.name)
     elif not roles.get("invoice"):
         for cen_doc in list(roles.get("census", [])):
-            if re.search(r"(benefit.*enroll|enrollment(\s*report)?|\bber\b|benefit\s*election)", cen_doc.name, re.I):
+            if re.search(r"(benefit.*enroll|enrollment([\s_\-]*report)?|\bber\b|benefit[\s_\-]*election)", cen_doc.name, re.I):
                 roles.setdefault("invoice", []).append(cen_doc)
                 log.info("      * Enrollment report %s also added to invoice as BER equivalent", cen_doc.name)
 
@@ -430,7 +450,7 @@ def run_pipeline(
         inv_docs = py_first_invoices
         log.info("🚀 [AGENT PYTHON-FIRST] Using %d Python-verified medical invoice(s)", len(inv_docs))
     else:
-        inv_docs = [parse_invoice(d) for d in roles["invoice"]]
+        inv_docs = [parse_invoice(d, all_docs=docs) for d in roles["invoice"]]
     if blueprint is not None:
         blueprint.apply_to_invoices(inv_docs)
     selected, inv_findings, period = select_invoices(inv_docs)
@@ -452,6 +472,11 @@ def run_pipeline(
                               f"dated {s.doc_date:%m/%d/%Y}" if s.doc_date else ""] if x)
         for s in selected)
     invoice_records = combine_records(selected)
+    # Section 20 deterministic plan code -> readable plan name resolution & normalization
+    from rules.s20_plan_resolution import apply_plan_name_resolution
+    _plan_code_map = apply_plan_name_resolution(census, invoice_records, docs)
+    if _plan_code_map:
+        log.info("      * Resolved %d carrier plan code(s) to readable medical plan names", len(_plan_code_map))
     have_invoice = bool(invoice_records)
     if not roles["invoice"]:
         F.notes.append("No invoice was provided. Invoice comparison was not performed.")
@@ -475,6 +500,19 @@ def run_pipeline(
             census, reference_date=ref_date, waiting_days=wait_days, waiting_rule=wait_rule,
             docs=docs, effective_date=prospect.effective_date, tracer=tracer,
         )
+
+    # 4.1B Deterministic Section 9.1 Authoritative Active FT/PT Roster Filter (applies to both
+    # deterministic and Agent-Python-First builds; preserves billed invoice subscribers & email new hires).
+    if census and census.employees:
+        from rules.s09_s21_status_precedence import filter_absent_from_authoritative_ft_pt_roster
+        from census_builder import recalculate_row_numbers
+        _auth_removed = filter_absent_from_authoritative_ft_pt_roster(census, docs, invoice_records)
+        if _auth_removed:
+            recalculate_row_numbers(census)
+            log.info(
+                "      * Section 9.1 authoritative FT/PT active roster excluded %d inactive/unlisted employee(s): %s",
+                len(_auth_removed), ", ".join(_auth_removed[:12]),
+            )
 
     # 4.2 Authoritative Population Controls (Test/Placeholder rows + Agent-identified excluded/terminated employees)
     # Skip heuristic multi-file exclusion when Agent-Python-First already built the exact canonical population
@@ -595,6 +633,9 @@ def run_pipeline(
                             else:
                                 e.disposition = "INCLUDE_ACTIVE_MEDICAL"
                                 e.eligibility_status = "ENROLLED"
+                                e.waive_reason = ""
+                                if (e.plan or "").strip().upper() in ("NA", "N/A"):
+                                    e.plan = ""
                         if ov_cobra in ("Y", "N"):
                             e.cobra = ov_cobra
                         e.note(f"Status set to {e.coverage} ({ov_rsn})", red=False)
@@ -1199,6 +1240,9 @@ def run_pipeline(
                                     else:
                                         e.disposition = "INCLUDE_ACTIVE_MEDICAL"
                                         e.eligibility_status = "ENROLLED"
+                                        e.waive_reason = ""
+                                        if (e.plan or "").strip().upper() in ("NA", "N/A"):
+                                            e.plan = ""
                                 if ocob in ("Y", "N"):
                                     e.cobra = ocob
                                 e.note(f"Auditor repair: status set to {e.coverage} ({orsn})", red=False)
@@ -1317,14 +1361,23 @@ def run_pipeline(
                     )
 
             # Compulsory-only full Python-Sandbox Repair: fires ONLY when the post-generation
-            # auditor still reports Status=FAILED (Critical/High findings) after lightweight
-            # field patches. Zero extra API calls on clean runs.
+            # auditor still reports Status=FAILED OR an unresolved HIGH/CRITICAL population/dependent
+            # integrity defect (e.g. a dropped employee or household). Zero extra API calls on clean runs.
             _still_failed = (
                 workbook_audit_report is not None
-                and str(getattr(workbook_audit_report, "overall_status", "")).lower() == "failed"
-                and any(
-                    str(getattr(f, "severity", "")).lower() in ("critical", "high")
-                    for f in (getattr(workbook_audit_report, "findings", None) or [])
+                and (
+                    (
+                        str(getattr(workbook_audit_report, "overall_status", "")).lower() == "failed"
+                        and any(
+                            str(getattr(f, "severity", "")).lower() in ("critical", "high")
+                            for f in (getattr(workbook_audit_report, "findings", None) or [])
+                        )
+                    )
+                    or any(
+                        str(getattr(f, "severity", "")).lower() in ("critical", "high")
+                        and str(getattr(f, "category", "")).lower() == "population_or_dependent_integrity"
+                        for f in (getattr(workbook_audit_report, "findings", None) or [])
+                    )
                 )
             )
             if _still_failed:
@@ -1426,6 +1479,66 @@ def run_pipeline(
         except Exception as _aud_err:
             log.warning("Post-Generation Workbook Auditor skipped: %s", _aud_err)
 
+    # Stage 8c: Mandatory Section 30.15 Saved-Workbook Formatting & Reconciliation Delivery Gate ---
+    # Reads the actual saved .xlsx file(s) back from disk and prevents delivery if required checks fail.
+    delivery_gate_passed = True
+    delivery_errors: list[str] = []
+    withheld_files: list[str] = []
+    if out_path and out_path.exists():
+        expected_kind = "RAPT" if (routing.carrier == C.CARRIER_FLORIDA_BLUE or routing.is_florida) else "MARSH"
+        gate_ok, gate_findings = run_saved_workbook_delivery_gate(
+            out_path,
+            expected_template_kind=expected_kind,
+            sbu_path=sbu_path if (sbu_path and sbu_path.exists()) else None,
+        )
+        crit_gate = [f for f in gate_findings if f.severity == "critical"]
+        if not gate_ok or crit_gate:
+            delivery_gate_passed = False
+            for gf in crit_gate:
+                err_msg = f"[DELIVERY GATE FAILED - {gf.code or gf.category}] {gf.output_location}: {gf.summary}"
+                delivery_errors.append(err_msg)
+                log.error("❌ %s", err_msg)
+            # Determine which saved workbook(s) failed and withhold them from delivery
+            primary_failed = any(
+                not (f.code or "").startswith("SBU_") and (f.code or "") != "MARSH_SBU_POPULATION_MISMATCH"
+                for f in crit_gate
+            )
+            sbu_failed = any(
+                (f.code or "").startswith("SBU_") or (f.code or "") == "MARSH_SBU_POPULATION_MISMATCH"
+                for f in crit_gate
+            )
+            if primary_failed and out_path and out_path.exists():
+                withheld_files.append(out_path.name)
+                try:
+                    out_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                out_path = None
+                # For Cigna, if primary Marsh fails, withhold SBU too per Section 24.3
+                if sbu_path and sbu_path.exists():
+                    withheld_files.append(sbu_path.name)
+                    try:
+                        sbu_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    sbu_path = None
+            elif sbu_failed and sbu_path and sbu_path.exists():
+                withheld_files.append(sbu_path.name)
+                try:
+                    sbu_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                sbu_path = None
+            log.error(
+                "❌ [DELIVERY GATE] Withheld defective workbook(s): %s (%d critical failure(s))",
+                withheld_files, len(crit_gate),
+            )
+        else:
+            log.info(
+                "✅ [DELIVERY GATE] Section 30.15 saved-workbook verification PASSED for %s%s",
+                out_path.name, f" + {sbu_path.name}" if sbu_path else "",
+            )
+
     # Diagnostic Trace deliverable
     trace_summary = tracer.format_summary()
     trace_path = output_dir / f"Diagnostic_Trace_{name}_{stamp}.txt"
@@ -1435,6 +1548,8 @@ def run_pipeline(
     summary = exception_summary(F, census, audit)
     if workbook_audit_report is not None:
         summary = summary + "\n\n" + workbook_audit_report.format_text()
+    if delivery_errors:
+        summary = summary + "\n\nSAVED-WORKBOOK DELIVERY GATE: FAILED (WORKBOOK WITHHELD)\n" + "\n".join(f"  - {e}" for e in delivery_errors)
     if out_path:
         txt_path = output_dir / out_path.name.replace(".xlsx", "_exceptions.txt")
     else:
@@ -1584,6 +1699,12 @@ def run_pipeline(
         "blueprint": blueprint.to_summary_dict() if blueprint is not None else None,
         "invoice_control_gate": inv_control_gate,
         "workbook_audit": workbook_audit_report.to_dict() if workbook_audit_report is not None else None,
+        "delivery_gate": {
+            "passed": delivery_gate_passed,
+            "status": "PASSED" if delivery_gate_passed else "ERROR",
+            "withheld_files": withheld_files,
+            "errors": delivery_errors,
+        },
         "summary": summary,
         "audit": audit,
         "findings": F,

@@ -292,46 +292,51 @@ def _cell_str(v: Any) -> str:
 
 
 def _read_workbook_structure(workbook_path: Path) -> dict[str, Any]:
-    """Read the saved Marsh or RAPT workbook into a compact structured dictionary."""
+    """Read the saved Marsh or RAPT workbook dynamically into a compact structured dictionary."""
+    import census_config as C
+
     wb = openpyxl.load_workbook(workbook_path, data_only=False)
     sheet_names = list(wb.sheetnames)
-    is_marsh = "Group Info + Census" in sheet_names
-    ws_census = wb["Group Info + Census"] if is_marsh else wb.active
-    ws_sum = wb["Summary"] if "Summary" in sheet_names else None
+    layout = C.resolve_template_layout(wb)
+    is_marsh = layout["template_kind"] == "MARSH"
+    ws_census = wb[layout["census_sheet"]]
+    sum_name = layout.get("summary_sheet")
+    ws_sum = wb[sum_name] if (sum_name and sum_name in sheet_names) else None
 
-    header_row = 12 if is_marsh else 12
-    first_data_row = 14 if is_marsh else 14
-    if not is_marsh:
-        # Locate actual RAPT header row dynamically
-        for r_try in range(10, min(20, ws_census.max_row + 1)):
-            row_l = " ".join(_cell_str(ws_census.cell(r_try, c).value).lower() for c in range(1, 12))
-            if "first name" in row_l and ("last name" in row_l or "dob" in row_l or "date of birth" in row_l):
-                header_row = r_try
-                first_data_row = r_try + 1
-                break
+    header_row = layout["header_row"]
+    first_data_row = layout["first_data_row"]
+    cc = layout["census_cols"]
+    comp_cols = layout["comp_cols"]
 
     # 1. Group Info / Prospect block (rows above header_row)
     group_info: dict[str, str] = {}
     if is_marsh:
-        for r in range(4, 8):
+        for r in range(1, min(header_row, 12)):
             for lc, vc in ((1, 2), (4, 5), (7, 8)):
                 lbl = _cell_str(ws_census.cell(r, lc).value).rstrip(":")
                 val = _cell_str(ws_census.cell(r, vc).value)
                 if lbl:
                     group_info[lbl] = val
     else:
+        from openpyxl.cell.cell import MergedCell
         for r in range(1, header_row):
-            for c_i in range(1, 10):
-                lbl = _cell_str(ws_census.cell(r, c_i).value)
-                if lbl and lbl.endswith(":") or lbl.lower() in {
+            for c_i in range(1, 11):
+                cell = ws_census.cell(r, c_i)
+                if isinstance(cell, MergedCell):
+                    continue
+                lbl = _cell_str(cell.value)
+                if lbl and (lbl.endswith(":") or lbl.lower() in {
                     "company", "group name", "proposed effective date", "sic", "address",
                     "city/state/zip", "referral", "sales person",
-                }:
-                    val = _cell_str(ws_census.cell(r, c_i + 1).value)
+                }):
+                    nc = c_i + 1
+                    while nc <= 12 and isinstance(ws_census.cell(r, nc), MergedCell):
+                        nc += 1
+                    val = _cell_str(ws_census.cell(r, nc).value)
                     group_info[lbl.rstrip(":")] = val
 
     # 2. Column headers
-    max_col = min(ws_census.max_column, 26)
+    max_col = min(max(ws_census.max_column, layout["last_col"]), 30)
     headers: dict[int, str] = {}
     for col in range(1, max_col + 1):
         hv = _cell_str(ws_census.cell(header_row, col).value)
@@ -340,12 +345,14 @@ def _read_workbook_structure(workbook_path: Path) -> dict[str, Any]:
         if hv:
             headers[col] = hv
 
-    # 3. Scan census & comparison rows (skipping completely blank rows)
+    # 3. Scan census & comparison rows (stopping at RAPT instruction row or blank streak)
     data_rows: list[dict[str, Any]] = []
     blank_streak = 0
     for r in range(first_data_row, ws_census.max_row + 1):
+        first_col_txt = _cell_str(ws_census.cell(r, 1).value).lower()
+        if first_col_txt.startswith("instructions:"):
+            break
         vals = {col: ws_census.cell(r, col).value for col in headers}
-        # Detect if row has any data beyond pre-printed template row number in Col A
         non_a = [v for c_i, v in vals.items() if c_i != 1 and _cell_str(v) != ""]
         if not non_a:
             blank_streak += 1
@@ -370,20 +377,20 @@ def _read_workbook_structure(workbook_path: Path) -> dict[str, Any]:
         })
 
     # 5. Classify rows (census EEs, census Deps, invoice-only)
-    role_col = 7 if is_marsh else next((c_i for c_i, h in headers.items() if "rel" in h.lower() or "member type" in h.lower()), 7)
-    cov_col = 8 if is_marsh else next((c_i for c_i, h in headers.items() if "cov" in h.lower() or "tier" in h.lower()), 8)
-    plan_col = 10 if is_marsh else next((c_i for c_i, h in headers.items() if "plan" in h.lower() and c_i <= 12), 10)
-    comp_start = 11 if is_marsh else 13
-    res_col = next((c_i for c_i, h in headers.items() if "comparison result" in h.lower()), comp_start + 9)
-    notes_col = next((c_i for c_i, h in headers.items() if h.lower() == "notes"), comp_start + 10)
+    role_col = cc.get("relationship", 7)
+    cov_col = cc.get("coverage", 8 if is_marsh else 9)
+    plan_col = cc.get("plan", 10 if is_marsh else 11)
+    comp_start = layout["comp_start_col"]
+    res_col = comp_cols.get("result", comp_start + 4)
+    notes_col = comp_cols.get("notes", comp_start + 5)
 
     ee_rows = []
     dep_rows = []
     inv_only_rows = []
     for dr in data_rows:
         v = dr["vals"]
-        has_census_identity = bool(_cell_str(v.get(2)) or _cell_str(v.get(3)))
-        has_inv_name = bool(_cell_str(v.get(comp_start)))
+        has_census_identity = bool(_cell_str(v.get(cc.get("first", 2))) or _cell_str(v.get(cc.get("last", 3))))
+        has_inv_name = bool(_cell_str(v.get(comp_cols.get("inv_name", comp_start))))
         role_val = _cell_str(v.get(role_col)).upper()
         res_val = _cell_str(v.get(res_col))
         if (not has_census_identity and has_inv_name) or "not found in census" in res_val.lower():
@@ -409,6 +416,9 @@ def _read_workbook_structure(workbook_path: Path) -> dict[str, Any]:
         "workbook_name": workbook_path.name,
         "template_kind": "Marsh" if is_marsh else "RAPT",
         "sheet_names": sheet_names,
+        "summary_sheet_name": sum_name,
+        "header_row": header_row,
+        "first_data_row": first_data_row,
         "group_info": group_info,
         "headers": headers,
         "col_profiles": col_profiles,
@@ -416,6 +426,7 @@ def _read_workbook_structure(workbook_path: Path) -> dict[str, Any]:
         "cov_col": cov_col,
         "plan_col": plan_col,
         "comp_start": comp_start,
+        "comp_cols": comp_cols,
         "res_col": res_col,
         "notes_col": notes_col,
         "data_rows": data_rows,
@@ -427,26 +438,52 @@ def _read_workbook_structure(workbook_path: Path) -> dict[str, Any]:
 
 
 def _read_sbu_structure(sbu_path: Path) -> dict[str, Any]:
+    import census_config as C
+
     wb = openpyxl.load_workbook(sbu_path, data_only=False)
-    out: dict[str, Any] = {"workbook_name": sbu_path.name, "census_rows": 0, "role_counts": {}, "waived_counts": {}, "company_info": {}}
-    if "Census" in wb.sheetnames:
-        ws = wb["Census"]
+    layout = C.resolve_template_layout(wb, "SBU")
+    sc = layout["census_cols"]
+    first_data = layout["first_data_row"]
+    out: dict[str, Any] = {
+        "workbook_name": sbu_path.name,
+        "sheet_names": list(wb.sheetnames),
+        "census_rows": 0,
+        "ee_rows": 0,
+        "dep_rows": 0,
+        "role_counts": {},
+        "gender_counts": {},
+        "waived_counts": {},
+        "company_info": {},
+    }
+    if layout["census_sheet"] in wb.sheetnames:
+        ws = wb[layout["census_sheet"]]
         roles = Counter()
+        genders = Counter()
         waived = Counter()
-        cnt = 0
-        for r in range(5, ws.max_row + 1):
-            fn = _cell_str(ws.cell(r, 1).value)
-            ln = _cell_str(ws.cell(r, 2).value)
+        cnt = ee_cnt = dep_cnt = 0
+        for r in range(first_data, ws.max_row + 1):
+            fn = _cell_str(ws.cell(r, sc["first"]).value)
+            ln = _cell_str(ws.cell(r, sc["last"]).value)
             if not (fn or ln):
                 continue
             cnt += 1
-            roles[_cell_str(ws.cell(r, 3).value) or "(blank)"] += 1
-            waived[_cell_str(ws.cell(r, 7).value) or "(blank)"] += 1
+            rv = _cell_str(ws.cell(r, sc["type"]).value) or "(blank)"
+            roles[rv] += 1
+            if rv.lower() == "employee":
+                ee_cnt += 1
+            else:
+                dep_cnt += 1
+            genders[_cell_str(ws.cell(r, sc["gender"]).value) or "(blank)"] += 1
+            waived[_cell_str(ws.cell(r, sc["waived"]).value) or "(blank)"] += 1
         out["census_rows"] = cnt
+        out["ee_rows"] = ee_cnt
+        out["dep_rows"] = dep_cnt
         out["role_counts"] = dict(roles)
+        out["gender_counts"] = dict(genders)
         out["waived_counts"] = dict(waived)
-    if "Company Info" in wb.sheetnames:
-        ws_c = wb["Company Info"]
+    co_name = layout.get("company_sheet") or C.SBU_COMPANY_SHEET
+    if co_name and co_name in wb.sheetnames:
+        ws_c = wb[co_name]
         for r in range(1, ws_c.max_row + 1):
             k = _cell_str(ws_c.cell(r, 1).value).rstrip(":")
             v = _cell_str(ws_c.cell(r, 2).value)
@@ -786,6 +823,669 @@ def run_deterministic_output_audit(
     return audit_findings, safe_patches
 
 
+# ------------------------------------ Section 30.15 Saved-Workbook Gate -----
+def _cell_is_bold(cell) -> bool:
+    """Return True if cell or any rich-text run inside cell has bold=True."""
+    from openpyxl.cell.cell import MergedCell
+    from openpyxl.cell.rich_text import CellRichText, TextBlock
+    if isinstance(cell, MergedCell):
+        return False
+    if cell.font and cell.font.bold:
+        return True
+    if isinstance(cell.value, CellRichText):
+        for item in cell.value:
+            if isinstance(item, TextBlock) and item.font and item.font.b:
+                return True
+    return False
+
+
+def _cell_or_merge_bordered(ws, r: int, c: int, merge_map: dict[tuple[int, int], tuple[int, int, int, int]]) -> bool:
+    """Validate displayed borders accurately, checking outer boundaries for merged ranges."""
+    rng = merge_map.get((r, c))
+    if rng is not None:
+        r1, c1, r2, c2 = rng
+        # Verify displayed outer border on the top-left / bottom-right corners of the merged box
+        tl = ws.cell(r1, c1).border
+        tr = ws.cell(r1, c2).border
+        bl = ws.cell(r2, c1).border
+        br = ws.cell(r2, c2).border
+        has_top = bool(tl and tl.top and tl.top.style)
+        has_left = bool(tl and tl.left and tl.left.style)
+        has_right = bool(tr and tr.right and tr.right.style)
+        has_bottom = bool(bl and bl.bottom and bl.bottom.style) or bool(br and br.bottom and br.bottom.style)
+        return has_top and has_left and has_right and has_bottom
+    b = ws.cell(r, c).border
+    return bool(
+        b
+        and b.left and b.left.style
+        and b.right and b.right.style
+        and b.top and b.top.style
+        and b.bottom and b.bottom.style
+    )
+
+
+def _build_merge_map(ws) -> dict[tuple[int, int], tuple[int, int, int, int]]:
+    m: dict[tuple[int, int], tuple[int, int, int, int]] = {}
+    for rng in ws.merged_cells.ranges:
+        box = (rng.min_row, rng.min_col, rng.max_row, rng.max_col)
+        for rr in range(rng.min_row, rng.max_row + 1):
+            for cc in range(rng.min_col, rng.max_col + 1):
+                m[(rr, cc)] = box
+    return m
+
+
+def _check_saved_sbu_workbook(sbu_path: Path) -> tuple[list[AuditFinding], dict[str, Any]]:
+    """Run Section 30.15 saved-file delivery checks on an SBU workbook."""
+    import census_config as C
+    from utils import norm_key
+
+    findings: list[AuditFinding] = []
+    meta: dict[str, Any] = {"ee_count": 0, "dep_count": 0, "ft_company_info": None}
+    if not sbu_path.exists():
+        findings.append(AuditFinding(
+            severity="critical", category="other", output_location=str(sbu_path.name),
+            source_evidence="Expected SBU workbook missing on disk",
+            summary=f"SBU workbook does not exist: {sbu_path.name}",
+            code="SBU_FILE_MISSING",
+        ))
+        return findings, meta
+
+    wb = openpyxl.load_workbook(sbu_path, data_only=False)
+    try:
+        # 1. Exact worksheets & order
+        if tuple(wb.sheetnames) != C.SBU_EXPECTED_SHEETS:
+            findings.append(AuditFinding(
+                severity="critical", category="other", output_location=sbu_path.name,
+                source_evidence=f"Expected sheets {list(C.SBU_EXPECTED_SHEETS)}",
+                summary=f"SBU workbook has unauthorized sheets {wb.sheetnames} instead of {list(C.SBU_EXPECTED_SHEETS)}.",
+                code="SBU_WRONG_SHEETS",
+            ))
+            return findings, meta
+
+        ws = wb[C.SBU_CENSUS_SHEET]
+        layout = C.resolve_template_layout(wb, "SBU")
+        sc = layout["census_cols"]
+        hdr_row = layout["header_row"]
+        first_data = layout["first_data_row"]
+        last_col = layout["last_col"]
+
+        if hdr_row != C.SBU_HEADER_ROW or first_data != C.SBU_FIRST_DATA_ROW:
+            findings.append(AuditFinding(
+                severity="critical", category="column_heading_mismatch", output_location=f"{sbu_path.name}!Census",
+                source_evidence=f"Expected header Row {C.SBU_HEADER_ROW}, data Row {C.SBU_FIRST_DATA_ROW}",
+                summary=f"SBU header/data rows shifted (found header={hdr_row}, data={first_data}).",
+                code="SBU_HEADER_SHIFT",
+            ))
+
+        # Freeze pane must stay A5
+        if ws.freeze_panes != C.SBU_FREEZE_PANE:
+            findings.append(AuditFinding(
+                severity="critical", category="other", output_location=f"{sbu_path.name}!Census",
+                source_evidence=f"Section 24.1 requires freeze pane at {C.SBU_FREEZE_PANE}",
+                summary=f"SBU Census freeze pane is {ws.freeze_panes!r} instead of {C.SBU_FREEZE_PANE!r}.",
+                code="SBU_FREEZE_PANE",
+            ))
+
+        # No comparison headers added after Col M
+        extra_hdrs = [_cell_str(ws.cell(hdr_row, c).value) for c in range(last_col + 1, min(ws.max_column + 1, 26)) if _cell_str(ws.cell(hdr_row, c).value)]
+        if extra_hdrs:
+            findings.append(AuditFinding(
+                severity="critical", category="column_heading_mismatch", output_location=f"{sbu_path.name}!Census",
+                source_evidence="Section 24.1 forbids comparison/extra columns in SBU",
+                summary=f"Unauthorized columns found past Col M in SBU: {extra_hdrs}.",
+                code="SBU_EXTRA_COLUMNS",
+            ))
+
+        bold_cells: list[str] = []
+        unbordered_cells: list[str] = []
+        bad_gender: list[str] = []
+        bad_waived: list[str] = []
+        bad_ssn: list[str] = []
+        bad_zip: list[str] = []
+        bad_date: list[str] = []
+        merge_map = _build_merge_map(ws)
+
+        last_data_row = first_data - 1
+        for r in range(first_data, ws.max_row + 1):
+            fn = _cell_str(ws.cell(r, sc["first"]).value)
+            ln = _cell_str(ws.cell(r, sc["last"]).value)
+            if not (fn or ln):
+                continue
+            last_data_row = r
+            role_v = _cell_str(ws.cell(r, sc["type"]).value)
+            is_ee = role_v.lower() == "employee"
+            if is_ee:
+                meta["ee_count"] += 1
+            else:
+                meta["dep_count"] += 1
+
+            g_v = _cell_str(ws.cell(r, sc["gender"]).value)
+            if g_v and g_v not in ("M", "F"):
+                bad_gender.append(f"E{r}={g_v!r}")
+
+            w_v = _cell_str(ws.cell(r, sc["waived"]).value)
+            if is_ee and w_v not in ("Y", "N"):
+                bad_waived.append(f"G{r}={w_v!r}(EE)")
+            elif not is_ee and w_v != "":
+                bad_waived.append(f"G{r}={w_v!r}(Dep)")
+
+            if "ssn" in sc and _cell_str(ws.cell(r, sc["ssn"]).value):
+                bad_ssn.append(f"I{r}")
+
+            z_v = _cell_str(ws.cell(r, sc["zip"]).value)
+            if z_v and not re.fullmatch(r"\d{5}", z_v):
+                bad_zip.append(f"F{r}={z_v!r}")
+
+            dob_c = ws.cell(r, sc["dob"])
+            if dob_c.value is not None and hasattr(dob_c.value, "strftime"):
+                nf = str(dob_c.number_format or "").lower()
+                if "yyyy" not in nf:
+                    bad_date.append(f"D{r}({nf})")
+
+            for c in range(1, last_col + 1):
+                cell = ws.cell(r, c)
+                if cell.value is not None and _cell_is_bold(cell):
+                    bold_cells.append(f"{openpyxl.utils.get_column_letter(c)}{r}")
+                if not _cell_or_merge_bordered(ws, r, c, merge_map):
+                    unbordered_cells.append(f"{openpyxl.utils.get_column_letter(c)}{r}")
+
+        # Check header & hint row borders
+        for r_hdr in range(hdr_row, first_data):
+            for c in range(1, last_col + 1):
+                if not _cell_or_merge_bordered(ws, r_hdr, c, merge_map):
+                    unbordered_cells.append(f"{openpyxl.utils.get_column_letter(c)}{r_hdr}")
+
+        if bold_cells:
+            findings.append(AuditFinding(
+                severity="critical", category="other", output_location=f"{sbu_path.name}!Census",
+                source_evidence="Section 30.15 requires zero bold data cells in SBU A:M Row 5+",
+                summary=f"Found {len(bold_cells)} bold data cell(s) in SBU Census: {bold_cells[:8]}.",
+                code="SBU_BOLD_DATA_CELLS",
+            ))
+        if unbordered_cells:
+            findings.append(AuditFinding(
+                severity="critical", category="other", output_location=f"{sbu_path.name}!Census",
+                source_evidence="Section 30.15 requires full thin borders over SBU A3:M(last_data_row)",
+                summary=f"Found {len(unbordered_cells)} unbordered cell(s) in SBU Census: {unbordered_cells[:8]}.",
+                code="SBU_UNBORDERED_CELLS",
+            ))
+        if bad_gender:
+            findings.append(AuditFinding(
+                severity="critical", category="population_or_dependent_integrity", output_location=f"{sbu_path.name}!Census Col E",
+                source_evidence="Section 24.1 requires M or F dropdown values in SBU Biological Sex",
+                summary=f"Invalid SBU Biological Sex value(s): {bad_gender[:8]}.",
+                code="SBU_INVALID_GENDER",
+            ))
+        if bad_waived:
+            findings.append(AuditFinding(
+                severity="critical", category="population_or_dependent_integrity", output_location=f"{sbu_path.name}!Census Col G",
+                source_evidence="Section 24.1 requires Y/N on employee rows only and blank on dependent rows",
+                summary=f"Invalid SBU Waived value(s): {bad_waived[:8]}.",
+                code="SBU_INVALID_WAIVED",
+            ))
+        if bad_ssn:
+            findings.append(AuditFinding(
+                severity="critical", category="other", output_location=f"{sbu_path.name}!Census Col I",
+                source_evidence="Section 24.1 requires SSN column always blank",
+                summary=f"SBU SSN column populated at {bad_ssn[:8]}.",
+                code="SBU_SSN_POPULATED",
+            ))
+        if bad_zip:
+            findings.append(AuditFinding(
+                severity="high", category="other", output_location=f"{sbu_path.name}!Census Col F",
+                source_evidence="Section 24.1 requires 5-digit ZIP codes",
+                summary=f"Invalid ZIP format(s) in SBU: {bad_zip[:8]}.",
+                code="SBU_INVALID_ZIP",
+            ))
+        if bad_date:
+            findings.append(AuditFinding(
+                severity="high", category="other", output_location=f"{sbu_path.name}!Census Col D",
+                source_evidence="Section 30.15 requires 4-digit year date format",
+                summary=f"Non-4-digit-year DOB format(s) in SBU: {bad_date[:8]}.",
+                code="SBU_BAD_DATE_FORMAT",
+            ))
+
+        # Company Info Full-Time Employee count
+        ws_co = wb[C.SBU_COMPANY_SHEET]
+        for r in range(1, ws_co.max_row + 1):
+            k = norm_key(_cell_str(ws_co.cell(r, 1).value).rstrip(":"))
+            if k == "numberoffulltimeemployees":
+                v = ws_co.cell(r, 2).value
+                if isinstance(v, (int, float)):
+                    meta["ft_company_info"] = int(v)
+                elif isinstance(v, str) and v.strip().isdigit():
+                    meta["ft_company_info"] = int(v.strip())
+    finally:
+        wb.close()
+    return findings, meta
+
+
+def run_saved_workbook_delivery_gate(
+    workbook_path: Path,
+    *,
+    expected_template_kind: str,  # "RAPT" | "MARSH" | "SBU"
+    sbu_path: Optional[Path] = None,
+) -> tuple[bool, list[AuditFinding]]:
+    """Section 30.15 Saved-Workbook Formatting & Reconciliation Delivery Gate.
+
+    Reads the ALREADY-SAVED Excel file(s) from disk and verifies every required structural,
+    formatting, value, Summary Sheet, and Marsh-to-SBU reconciliation invariant.
+    Returns `(passed, findings)` where `passed` is True iff zero critical findings exist.
+    """
+    import census_config as C
+    from utils import norm_key
+
+    kind = expected_template_kind.strip().upper()
+    if kind == "SBU":
+        sbu_findings, _ = _check_saved_sbu_workbook(workbook_path)
+        crit = [f for f in sbu_findings if f.severity == "critical"]
+        return (len(crit) == 0), sbu_findings
+
+    findings: list[AuditFinding] = []
+    if not workbook_path.exists():
+        findings.append(AuditFinding(
+            severity="critical", category="other", output_location=str(workbook_path.name),
+            source_evidence="Saved primary workbook missing on disk",
+            summary=f"Primary workbook does not exist: {workbook_path.name}",
+            code="WORKBOOK_FILE_MISSING",
+        ))
+        return False, findings
+
+    wb = openpyxl.load_workbook(workbook_path, data_only=False)
+    try:
+        expected_sheets = C.MARSH_EXPECTED_SHEETS if kind == "MARSH" else C.RAPT_EXPECTED_SHEETS
+        if tuple(wb.sheetnames) != expected_sheets:
+            findings.append(AuditFinding(
+                severity="critical", category="other", output_location=workbook_path.name,
+                source_evidence=f"Section 30.15 requires exact worksheets {list(expected_sheets)}",
+                summary=f"Workbook has sheets {wb.sheetnames} instead of approved {list(expected_sheets)} (no Sheet1/Summary/extra sheets allowed).",
+                code="WRONG_WORKSHEET_NAMES",
+            ))
+            return False, findings
+
+        layout = C.resolve_template_layout(wb, kind)
+        ws = wb[layout["census_sheet"]]
+        ws_sum = wb[layout["summary_sheet"]]
+        hdr_row = layout["header_row"]
+        hint_row = layout.get("hint_row")
+        first_data = layout["first_data_row"]
+        cc = layout["census_cols"]
+        comp_cols = layout["comp_cols"]
+        last_col = layout["last_col"]
+
+        exp_hdr_row = C.MARSH_HEADER_ROW if kind == "MARSH" else C.HEADER_ROW
+        exp_first_data = C.MARSH_FIRST_DATA_ROW if kind == "MARSH" else C.FIRST_DATA_ROW
+        exp_comp_hdrs = C.MARSH_COMPARISON_HEADERS if kind == "MARSH" else C.COMPARISON_HEADERS
+        exp_comp_start = C.MARSH_COMPARISON_START_COL if kind == "MARSH" else C.COMPARISON_START_COL
+
+        if hdr_row != exp_hdr_row or first_data != exp_first_data:
+            findings.append(AuditFinding(
+                severity="critical", category="column_heading_mismatch", output_location=f"{workbook_path.name}!{ws.title}",
+                source_evidence=f"Expected header Row {exp_hdr_row}, data Row {exp_first_data}",
+                summary=f"Header/data row mismatch on '{ws.title}' (found header={hdr_row}, data={first_data}).",
+                code="HEADER_ROW_MISMATCH",
+            ))
+
+        # Verify exact unchanged comparison headers in exact order
+        actual_comp_hdrs = [_cell_str(ws.cell(hdr_row, exp_comp_start + i).value) for i in range(len(exp_comp_hdrs))]
+        if [C._norm_hdr(h) for h in actual_comp_hdrs] != [C._norm_hdr(h) for h in exp_comp_hdrs]:
+            findings.append(AuditFinding(
+                severity="critical", category="column_heading_mismatch", output_location=f"{workbook_path.name}!{ws.title} Row {hdr_row}",
+                source_evidence=f"Expected comparison headers {exp_comp_hdrs}",
+                summary=f"Comparison headers altered/reordered: found {actual_comp_hdrs}.",
+                code="COMPARISON_HEADERS_MISMATCH",
+            ))
+
+        # Marsh Row 13 comparison cells must remain blank
+        if kind == "MARSH" and hint_row:
+            dirty_hint = [
+                f"{openpyxl.utils.get_column_letter(c)}{hint_row}"
+                for c in range(exp_comp_start, exp_comp_start + len(exp_comp_hdrs))
+                if _cell_str(ws.cell(hint_row, c).value)
+            ]
+            if dirty_hint:
+                findings.append(AuditFinding(
+                    severity="critical", category="other", output_location=f"{workbook_path.name}!{ws.title} Row {hint_row}",
+                    source_evidence="Section 8.6 requires Marsh K13:U13 blank",
+                    summary=f"Marsh hint row comparison cells not blank: {dirty_hint}.",
+                    code="MARSH_HINT_ROW_POLLUTED",
+                ))
+
+        # Scan populated census rows
+        merge_map = _build_merge_map(ws)
+        bold_cells: list[str] = []
+        unbordered_cells: list[str] = []
+        bad_match_fmt: list[str] = []
+        bad_date_fmt: list[str] = []
+        bad_plan_fmt: list[str] = []
+        bad_cov_codes: list[str] = []
+        bad_dep_links: list[str] = []
+        bad_zip_codes: list[str] = []
+
+        ee_row_ids: set[int] = set()
+        ee_count = 0
+        dep_count = 0
+        last_data_row = first_data - 1
+        found_rapt_instr = False
+
+        for r in range(first_data, ws.max_row + 1):
+            a_txt = _cell_str(ws.cell(r, 1).value).lower()
+            if a_txt.startswith("instructions:"):
+                found_rapt_instr = True
+                break
+            fn = _cell_str(ws.cell(r, cc["first"]).value)
+            ln = _cell_str(ws.cell(r, cc["last"]).value)
+            inv_n = _cell_str(ws.cell(r, comp_cols.get("inv_name", exp_comp_start)).value)
+            if not (fn or ln or inv_n):
+                continue
+            last_data_row = r
+            role_v = _cell_str(ws.cell(r, cc["relationship"]).value).upper()
+            if role_v == "EE":
+                ee_count += 1
+                rn_val = ws.cell(r, cc.get("data_row", cc.get("row_no", 1))).value
+                if isinstance(rn_val, (int, float)):
+                    ee_row_ids.add(int(rn_val))
+            elif role_v in ("SP", "CH", "DP"):
+                dep_count += 1
+                if kind == "RAPT" and "dep_of" in cc:
+                    dep_of_v = ws.cell(r, cc["dep_of"]).value
+                    if not isinstance(dep_of_v, (int, float)) or int(dep_of_v) not in ee_row_ids:
+                        bad_dep_links.append(f"H{r}={dep_of_v!r}")
+
+            # Approved coverage codes
+            cov_v = _cell_str(ws.cell(r, cc["coverage"]).value).upper()
+            allowed_cov = set(C.MARSH_APPROVED_COVERAGE if kind == "MARSH" else C.APPROVED_COVERAGE)
+            if cov_v and cov_v not in allowed_cov:
+                bad_cov_codes.append(f"{openpyxl.utils.get_column_letter(cc['coverage'])}{r}={cov_v!r}")
+
+            # ZIP 5-digit check
+            z_v = _cell_str(ws.cell(r, cc["zip"]).value)
+            if z_v and not re.fullmatch(r"\d{5}", z_v):
+                bad_zip_codes.append(f"{openpyxl.utils.get_column_letter(cc['zip'])}{r}={z_v!r}")
+
+            # DOB 4-digit year check
+            dob_c = ws.cell(r, cc["dob"])
+            if dob_c.value is not None and hasattr(dob_c.value, "strftime"):
+                nf = str(dob_c.number_format or "").lower()
+                if "yyyy" not in nf:
+                    bad_date_fmt.append(f"{openpyxl.utils.get_column_letter(cc['dob'])}{r}({nf})")
+
+            # Marsh Col J Medical Plan Name must NOT have date format
+            if kind == "MARSH":
+                pl_c = ws.cell(r, cc["plan"])
+                pl_nf = str(pl_c.number_format or "").lower()
+                if pl_c.value is not None and any(tok in pl_nf for tok in ("yy", "mm-dd", "dd/mm")):
+                    bad_plan_fmt.append(f"J{r}({pl_nf})")
+
+            # Match % format must be percentage, never currency
+            mp_col = comp_cols.get("match_pct")
+            if mp_col:
+                mp_c = ws.cell(r, mp_col)
+                if mp_c.value is not None:
+                    mp_nf = str(mp_c.number_format or "")
+                    if "$" in mp_nf or "%" not in mp_nf:
+                        bad_match_fmt.append(f"{openpyxl.utils.get_column_letter(mp_col)}{r}({mp_nf})")
+
+            for c in range(1, last_col + 1):
+                cell = ws.cell(r, c)
+                if cell.value is not None and _cell_is_bold(cell):
+                    bold_cells.append(f"{openpyxl.utils.get_column_letter(c)}{r}")
+                if not _cell_or_merge_bordered(ws, r, c, merge_map):
+                    unbordered_cells.append(f"{openpyxl.utils.get_column_letter(c)}{r}")
+
+        # Verify header + hint row borders
+        for r_h in range(hdr_row, first_data):
+            for c in range(1, last_col + 1):
+                if not _cell_or_merge_bordered(ws, r_h, c, merge_map):
+                    unbordered_cells.append(f"{openpyxl.utils.get_column_letter(c)}{r_h}")
+
+        if kind == "RAPT" and not found_rapt_instr:
+            # Check remaining rows below last_data_row in case max_row was larger
+            for r_i in range(max(first_data, last_data_row + 1), ws.max_row + 1):
+                if _cell_str(ws.cell(r_i, 1).value).lower().startswith("instructions:"):
+                    found_rapt_instr = True
+                    break
+            if not found_rapt_instr:
+                findings.append(AuditFinding(
+                    severity="critical", category="other", output_location=f"{workbook_path.name}!{ws.title}",
+                    source_evidence="Section 8.5 requires preserving the RAPT template Instructions row",
+                    summary="RAPT template 'Instructions:' row is missing or was overwritten.",
+                    code="RAPT_INSTRUCTION_ROW_MISSING",
+                ))
+
+        if bold_cells:
+            findings.append(AuditFinding(
+                severity="critical", category="other", output_location=f"{workbook_path.name}!{ws.title}",
+                source_evidence="Section 30.15 requires zero bold data cells",
+                summary=f"Found {len(bold_cells)} bold data cell(s) on '{ws.title}': {bold_cells[:10]}.",
+                code="BOLD_DATA_CELLS",
+            ))
+        if unbordered_cells:
+            findings.append(AuditFinding(
+                severity="critical", category="other", output_location=f"{workbook_path.name}!{ws.title}",
+                source_evidence="Section 30.15 requires zero unbordered cells in populated census/comparison range",
+                summary=f"Found {len(unbordered_cells)} unbordered cell(s) on '{ws.title}': {unbordered_cells[:10]}.",
+                code="UNBORDERED_CELLS",
+            ))
+        if bad_match_fmt:
+            findings.append(AuditFinding(
+                severity="critical", category="other", output_location=f"{workbook_path.name}!{ws.title}",
+                source_evidence="Section 30.15 requires Match % formatted as percentage, never currency",
+                summary=f"Invalid Match % number format(s): {bad_match_fmt[:8]}.",
+                code="BAD_MATCH_PCT_FORMAT",
+            ))
+        if bad_date_fmt:
+            findings.append(AuditFinding(
+                severity="critical", category="other", output_location=f"{workbook_path.name}!{ws.title}",
+                source_evidence="Section 30.15 requires 4-digit year date format",
+                summary=f"Non-4-digit-year date format(s): {bad_date_fmt[:8]}.",
+                code="BAD_DATE_FORMAT",
+            ))
+        if bad_plan_fmt:
+            findings.append(AuditFinding(
+                severity="critical", category="other", output_location=f"{workbook_path.name}!{ws.title} Col J",
+                source_evidence="Section 8.6 requires Marsh Medical Plan Name in text/General format, not date format",
+                summary=f"Marsh Medical Plan Name cells still carry date format: {bad_plan_fmt[:8]}.",
+                code="MARSH_PLAN_DATE_FORMAT",
+            ))
+        if bad_cov_codes:
+            findings.append(AuditFinding(
+                severity="critical", category="population_or_dependent_integrity", output_location=f"{workbook_path.name}!{ws.title}",
+                source_evidence=f"Allowed coverage codes for {kind}: {sorted(allowed_cov)}",
+                summary=f"Unapproved coverage code(s) found: {bad_cov_codes[:8]}.",
+                code="UNAPPROVED_COVERAGE_CODE",
+            ))
+        if bad_dep_links:
+            findings.append(AuditFinding(
+                severity="critical", category="population_or_dependent_integrity", output_location=f"{workbook_path.name}!{ws.title} Col H",
+                source_evidence="Section 8.5 requires every RAPT dependent Col H to reference an included employee's Col A Data Row",
+                summary=f"Invalid RAPT dependent-of-row link(s): {bad_dep_links[:8]}.",
+                code="INVALID_RAPT_DEP_LINK",
+            ))
+        if bad_zip_codes:
+            findings.append(AuditFinding(
+                severity="high", category="other", output_location=f"{workbook_path.name}!{ws.title}",
+                source_evidence="Section 30.15 requires 5-digit ZIP codes",
+                summary=f"Non-5-digit ZIP value(s): {bad_zip_codes[:8]}.",
+                code="INVALID_ZIP_FORMAT",
+            ))
+
+        # ---- Summary Sheet Section 23 / 30.15 validation ----
+        if ws_sum.views.sheetView and ws_sum.views.sheetView[0].showGridLines is not False:
+            findings.append(AuditFinding(
+                severity="critical", category="other", output_location=f"{workbook_path.name}!Summary Sheet",
+                source_evidence="Section 23 requires hidden gridlines on Summary Sheet",
+                summary="Summary Sheet gridlines are not hidden.",
+                code="SUMMARY_GRIDLINES_VISIBLE",
+            ))
+        if ws_sum.freeze_panes is not None:
+            findings.append(AuditFinding(
+                severity="critical", category="other", output_location=f"{workbook_path.name}!Summary Sheet",
+                source_evidence="Section 23 requires no freeze panes on Summary Sheet",
+                summary=f"Summary Sheet has unauthorized freeze_panes={ws_sum.freeze_panes!r}.",
+                code="SUMMARY_FREEZE_PANES",
+            ))
+
+        # Check unauthorized legacy sections & bold data cells on Summary Sheet
+        forbidden_headings = {
+            "findings summary", "findings notes", "premium change analysis",
+            "premium reconciliation", "census audit", "dependent audit",
+            "waiting period employees", "exception report", "post-generation qa audit flags",
+        }
+        sum_kv: dict[str, Any] = {}
+        sum_bold_data: list[str] = []
+        sum_merge_map = _build_merge_map(ws_sum)
+        sec4_plan_enrollment_sum = 0
+        in_sec4 = False
+        in_sec5_or_6 = False
+        valid_tiers = {"EE", "ES", "EC", "FAM", "EF"}
+
+        for r in range(1, ws_sum.max_row + 1):
+            a_val = _cell_str(ws_sum.cell(r, 1).value)
+            a_low = a_val.lower()
+            if a_low in forbidden_headings:
+                findings.append(AuditFinding(
+                    severity="critical", category="other", output_location=f"{workbook_path.name}!Summary Sheet R{r}",
+                    source_evidence="Section 23 forbids legacy/extra sections on Summary Sheet",
+                    summary=f"Unauthorized section '{a_val}' found on Summary Sheet at row {r}.",
+                    code="SUMMARY_UNAUTHORIZED_SECTION",
+                ))
+            if a_low == "current plan enrollment and rate tables":
+                in_sec4 = True
+                in_sec5_or_6 = False
+            elif a_low in ("renewal plan tables", "discrepancy summary"):
+                in_sec4 = False
+                in_sec5_or_6 = True
+
+            # Rows 4..21 label/value block
+            if 4 <= r <= 21 and a_val.endswith(":"):
+                lk = norm_key(a_val.rstrip(":"))
+                b_cell = ws_sum.cell(r, 2)
+                sum_kv[lk] = b_cell.value
+                if b_cell.value is not None and _cell_is_bold(b_cell):
+                    sum_bold_data.append(f"B{r}")
+                if not _cell_or_merge_bordered(ws_sum, r, 1, sum_merge_map) or not _cell_or_merge_bordered(ws_sum, r, 2, sum_merge_map):
+                    findings.append(AuditFinding(
+                        severity="critical", category="other", output_location=f"{workbook_path.name}!Summary Sheet R{r}",
+                        source_evidence="Section 23 requires borders on all Summary label/value rows",
+                        summary=f"Unbordered Summary Sheet label/value cell at Row {r}.",
+                        code="SUMMARY_UNBORDERED_CELL",
+                    ))
+            elif r >= 24 and a_val:
+                # Check if data row (not a merged section/table title or column-header row)
+                fill_rgb = str(ws_sum.cell(r, 1).fill.fgColor.rgb if (ws_sum.cell(r, 1).fill and ws_sum.cell(r, 1).fill.fill_type) else "")
+                is_header_or_title = fill_rgb.upper().endswith(("1F4E78", "D9E1F2", "F2F2F2"))
+                if not is_header_or_title:
+                    if in_sec4 and a_val.upper() in valid_tiers:
+                        cnt_v = ws_sum.cell(r, 2).value
+                        if isinstance(cnt_v, (int, float)):
+                            sec4_plan_enrollment_sum += int(cnt_v)
+                    for ci in range(1, 5):
+                        c_obj = ws_sum.cell(r, ci)
+                        if c_obj.value is not None and _cell_is_bold(c_obj):
+                            sum_bold_data.append(f"{openpyxl.utils.get_column_letter(ci)}{r}")
+
+        if sum_bold_data:
+            findings.append(AuditFinding(
+                severity="critical", category="other", output_location=f"{workbook_path.name}!Summary Sheet",
+                source_evidence="Section 23 requires regular weight on Summary values and table data rows",
+                summary=f"Bold data cell(s) found on Summary Sheet: {sum_bold_data[:8]}.",
+                code="SUMMARY_BOLD_DATA_CELLS",
+            ))
+
+        # Mathematical reconciliation controls on Summary Sheet (Section 23 / 30.15)
+        def _int_kv(key: str) -> Optional[int]:
+            v = sum_kv.get(key)
+            return int(v) if isinstance(v, (int, float)) else None
+
+        tot_s = _int_kv("totalemployees")
+        enr_s = _int_kv("enrolledemployees")
+        oth_s = _int_kv("otheremployeesnotenrolled")
+        wp_s = _int_kv("waitingperiodwp")
+        wo_s = _int_kv("waivedwo")
+        ne_s = _int_kv("noteligiblene")
+        rc_s = _int_kv("refusedcoveragerc")
+        und_s = _int_kv("coveragenotdetermined")
+        wp_el = _int_kv("wpemployeeswithelectedplan")
+        wp_ms = _int_kv("wpemployeesmissingplanelection")
+
+        if tot_s is not None and tot_s != ee_count:
+            findings.append(AuditFinding(
+                severity="critical", category="population_or_dependent_integrity", output_location=f"{workbook_path.name}!Summary Sheet",
+                source_evidence=f"Census sheet has {ee_count} employee rows",
+                summary=f"Summary Total Employees ({tot_s}) != Census sheet employee count ({ee_count}).",
+                code="SUMMARY_TOTAL_MISMATCH",
+            ))
+        if None not in (tot_s, enr_s, oth_s) and (enr_s + oth_s) != tot_s:
+            findings.append(AuditFinding(
+                severity="critical", category="internal_contradiction", output_location=f"{workbook_path.name}!Summary Sheet",
+                source_evidence="Section 23 control: Enrolled + Other Not Enrolled = Total Employees",
+                summary=f"Summary math mismatch: Enrolled ({enr_s}) + Other ({oth_s}) != Total ({tot_s}).",
+                code="SUMMARY_ENROLLED_MATH_MISMATCH",
+            ))
+        if None not in (oth_s, wp_s, wo_s, ne_s, rc_s, und_s) and (wp_s + wo_s + ne_s + rc_s + und_s) != oth_s:
+            findings.append(AuditFinding(
+                severity="critical", category="internal_contradiction", output_location=f"{workbook_path.name}!Summary Sheet",
+                source_evidence="Section 23 control: WP + WO + NE + RC + Undetermined = Other Not Enrolled",
+                summary=f"Summary non-enrolled breakdown ({wp_s}+{wo_s}+{ne_s}+{rc_s}+{und_s}) != Other Not Enrolled ({oth_s}).",
+                code="SUMMARY_NON_ENROLLED_MATH_MISMATCH",
+            ))
+        if None not in (wp_s, wp_el, wp_ms) and (wp_el + wp_ms) != wp_s:
+            findings.append(AuditFinding(
+                severity="critical", category="internal_contradiction", output_location=f"{workbook_path.name}!Summary Sheet",
+                source_evidence="Section 23 control: WP With Plan + WP Missing Plan = WP",
+                summary=f"Summary WP subcounts ({wp_el} + {wp_ms}) != WP ({wp_s}).",
+                code="SUMMARY_WP_MATH_MISMATCH",
+            ))
+        if enr_s is not None and sec4_plan_enrollment_sum != enr_s:
+            findings.append(AuditFinding(
+                severity="critical", category="internal_contradiction", output_location=f"{workbook_path.name}!Summary Sheet",
+                source_evidence="Section 23 control: sum of Section 4 plan Enrollment Counts = Enrolled Employees",
+                summary=f"Sum of Section 4 plan enrollment counts ({sec4_plan_enrollment_sum}) != Enrolled Employees ({enr_s}).",
+                code="SUMMARY_PLAN_ENROLLMENT_MISMATCH",
+            ))
+
+        # Marsh Group Info E5 Total Employees check
+        if kind == "MARSH" and tot_s is not None:
+            e5_val = ws["E5"].value
+            if isinstance(e5_val, (int, float)) and int(e5_val) != tot_s:
+                findings.append(AuditFinding(
+                    severity="critical", category="internal_contradiction", output_location=f"{workbook_path.name}!Group Info + Census!E5",
+                    source_evidence=f"Section 8.6 requires E5 Total Employees == Summary Sheet Total Employees ({tot_s})",
+                    summary=f"Marsh E5 Total Employees ({int(e5_val)}) != Summary Sheet Total Employees ({tot_s}).",
+                    code="MARSH_E5_TOTAL_MISMATCH",
+                ))
+    finally:
+        wb.close()
+
+    # Marsh-to-SBU reconciliation gate (Section 24.3 & 30.15)
+    if kind == "MARSH" and sbu_path is not None:
+        sbu_findings, sbu_meta = _check_saved_sbu_workbook(sbu_path)
+        findings.extend(sbu_findings)
+        if sbu_meta["ee_count"] != ee_count or sbu_meta["dep_count"] != dep_count:
+            findings.append(AuditFinding(
+                severity="critical", category="population_or_dependent_integrity",
+                output_location=f"{sbu_path.name}!Census",
+                source_evidence=f"Marsh finalized population: {ee_count} EEs, {dep_count} Deps",
+                summary=(
+                    f"Marsh-to-SBU population mismatch: SBU has {sbu_meta['ee_count']} EEs / {sbu_meta['dep_count']} Deps "
+                    f"vs. Marsh {ee_count} EEs / {dep_count} Deps."
+                ),
+                code="MARSH_SBU_POPULATION_MISMATCH",
+            ))
+        if sbu_meta["ft_company_info"] is not None and sbu_meta["ft_company_info"] != ee_count:
+            findings.append(AuditFinding(
+                severity="critical", category="internal_contradiction",
+                output_location=f"{sbu_path.name}!Company Info",
+                source_evidence=f"Section 24.1 requires Company Info Full-Time Employees == Marsh Summary Total Employees ({ee_count})",
+                summary=f"SBU Company Info Full-Time Employees ({sbu_meta['ft_company_info']}) != Marsh Total Employees ({ee_count}).",
+                code="SBU_COMPANY_INFO_FT_MISMATCH",
+            ))
+
+    crit = [f for f in findings if f.severity == "critical"]
+    return (len(crit) == 0), findings
+
+
 # ---------------------------------------------- Scoped LLM Semantic Auditor -
 def _auditor_llm_enabled() -> bool:
     if os.getenv("CENSUS_DISABLE_WORKBOOK_AUDITOR", "").strip().lower() in ("1", "true", "yes"):
@@ -1031,10 +1731,14 @@ def apply_safe_workbook_patches(
         return []
 
     wb = openpyxl.load_workbook(workbook_path)
-    if "Summary" not in wb.sheetnames:
+    sum_sheet_name = (
+        "Summary Sheet" if "Summary Sheet" in wb.sheetnames
+        else ("Summary" if "Summary" in wb.sheetnames else None)
+    )
+    if sum_sheet_name is None:
         wb.close()
         return []
-    ws_sum = wb["Summary"]
+    ws_sum = wb[sum_sheet_name]
 
     applied: list[SafeSummaryPatch] = []
     modified = False
@@ -1052,11 +1756,13 @@ def apply_safe_workbook_patches(
             applied.append(p)
             modified = True
 
-    # Append a concise Post-Generation QA Audit section at the bottom of Summary ONLY for unresolved critical/high findings
+    # Section 23 strictly forbids appending extra/audit sections onto the standardized 'Summary Sheet'.
+    # Only legacy synthetic workbooks with a 'Summary' sheet receive inline QA Audit Flags;
+    # approved 'Summary Sheet' deliverables keep QA audit flags exclusively in internal diagnostics.
     remaining = [f for f in high_or_crit if not any(
-        ap.applied and f"Summary!A{ap.summary_row}" == f.output_location for ap in applied
+        ap.applied and f"{sum_sheet_name}!A{ap.summary_row}" == f.output_location for ap in applied
     )]
-    if remaining:
+    if remaining and sum_sheet_name == "Summary":
         from openpyxl.styles import Font, PatternFill
         r = ws_sum.max_row + 2
         hdr_cell = ws_sum.cell(r, 1, "Post-Generation QA Audit Flags")

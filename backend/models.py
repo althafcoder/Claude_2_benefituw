@@ -74,6 +74,7 @@ class InvoiceRecord:
     raw_name: str = ""                         # exact invoice spelling
     tier: str = ""
     dob: Optional[date] = None
+    hire_date: Optional[date] = None
     gender: str = ""
     zip: str = ""
     plan: str = ""                             # normalized plan ID

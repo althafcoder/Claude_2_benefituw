@@ -220,17 +220,24 @@ def test_vikta_end_to_end_golden_regression(tmp_path, monkeypatch):
         assert len(sbu_names) == 68
         assert not any((ln or "").lower() == "zubieta" for _, ln in sbu_names)
 
-        # Marsh census must keep confirmed employee count = 42 and keep ALL 10 underwriting cols (A-J) blank for Zubieta
+        # Marsh census must keep confirmed employee count = 42 and NOT append invoice-only Zubieta as a census row
+        # (Section 16.5: report invoice-only discrepancies in Summary Sheet Section 6 Discrepancy Summary & Email)
         wb_m = openpyxl.load_workbook(marsh_out, data_only=True)
-        ws_m = wb_m.active
+        ws_m = wb_m[C.MARSH_CENSUS_SHEET]
         assert ws_m["E5"].value == 42
-        z_rows = [
+        z_census_rows = [
             r for r in range(C.MARSH_FIRST_DATA_ROW, ws_m.max_row + 1)
-            if "zubieta" in str(ws_m.cell(r, C.MARSH_COMPARISON_START_COL).value or "").lower()
+            if "zubieta" in str(ws_m.cell(r, 3).value or "").lower()
+            or "zubieta" in str(ws_m.cell(r, C.MARSH_COMPARISON_START_COL).value or "").lower()
         ]
-        assert len(z_rows) == 1
-        zr = z_rows[0]
-        assert all(ws_m.cell(zr, c).value is None for c in range(1, 11))  # ALL census cols A-J blank
+        assert z_census_rows == [], f"Section 16.5 forbids appending invoice-only rows on Census Sheet: {z_census_rows}"
+        ws_sum = wb_m[C.MARSH_SUMMARY_SHEET]
+        z_summary_rows = [
+            r for r in range(1, ws_sum.max_row + 1)
+            if "invoice employee not found in census" in str(ws_sum.cell(r, 1).value or "").lower()
+            and "zubieta" in str(ws_sum.cell(r, 2).value or "").lower()
+        ]
+        assert len(z_summary_rows) == 1, "Invoice-only Diego Zubieta must appear in Summary Sheet Discrepancy Summary"
         assert F.invoice_retro_adjustments == pytest.approx(2307.00)
         assert F.invoice_total_balance_due == pytest.approx(62590.73)
         assert F.counters.get("name_mismatch", 0) == 0
