@@ -43,3 +43,9 @@ def test_work_email_preferred_over_personal_email():
     # Fallback to Personal Email when Work Email is blank
     raw_row_no_work = {1: "personal@gmail.com", 2: ""}
     assert extract_employee_email(raw_row_no_work, headers) == "personal@gmail.com"
+
+
+def test_split_full_name_handles_double_comma_suffix():
+    from utils import split_full_name
+    assert split_full_name("RYAN, JR., FREDERICK J.") == ("FREDERICK J.", "RYAN JR.")
+    assert split_full_name("SMITH, JOHN A") == ("JOHN A", "SMITH")

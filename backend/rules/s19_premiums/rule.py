@@ -209,15 +209,23 @@ def _norm_tier_label(val: Any) -> str:
         return ""
     if low in ("employee", "employee only", "ee", "ee only", "single", "eo"):
         return "EE"
-    if low in ("employee + spouse", "employee & spouse", "ee + spouse", "ee & spouse", "es", "emp + spouse", "emp & spouse"):
+    if low in (
+        "employee + spouse", "employee & spouse", "ee + spouse", "ee & spouse", "es",
+        "emp + spouse", "emp & spouse", "emp. + spouse", "emp. & spouse",
+    ):
         return "ES"
     if low in (
         "employee + child(ren)", "employee & child(ren)", "ee + child(ren)", "ee & child(ren)",
         "employee + child", "employee & child", "employee + children", "employee & children",
         "ee + child", "ee + children", "ec",
+        "emp + child", "emp. + child", "emp + children", "emp. + children",
+        "emp + child(ren)", "emp. + child(ren)",
     ):
         return "EC"
-    if low in ("family", "employee + family", "employee & family", "ee + family", "ee & family", "fam", "ef"):
+    if low in (
+        "family", "employee + family", "employee & family", "ee + family", "ee & family",
+        "fam", "ef", "emp + family", "emp. + family", "emp & family", "emp. & family",
+    ):
         return "FAM"
     t = std_coverage(s)
     return t if t in _TIERS else ""
@@ -422,9 +430,58 @@ def _parse_alternating_multiplan_sheet(df: Any) -> tuple[dict, dict]:
     return ren_rates, cur_rates
 
 
+def _parse_mar_allocation_sheet(df: Any) -> tuple[dict, dict]:
+    """Layout C: Insperity Medical Allocation Report (MAR) with `Current Monthly Alloc.`
+    and `New Monthly Alloc.` columns and stacked plan headers (e.g. `500 Deductible`).
+    """
+    ren_rates: dict[tuple[str, str], float] = {}
+    cur_rates: dict[tuple[str, str], float] = {}
+    nrows, ncols = df.shape
+    cur_col = None
+    ren_col = None
+    hdr_row = None
+
+    for r in range(min(20, nrows)):
+        vals = [re.sub(r"\s+", " ", clean(v)).lower() for v in df.iloc[r].tolist()]
+        c_idx = next((i for i, v in enumerate(vals) if "current" in v and "monthly" in v and "alloc" in v), None)
+        n_idx = next((i for i, v in enumerate(vals) if ("new" in v or "renewal" in v) and "monthly" in v and "alloc" in v), None)
+        if c_idx is not None and n_idx is not None:
+            cur_col, ren_col, hdr_row = c_idx, n_idx, r
+            break
+
+    if cur_col is None or ren_col is None or hdr_row is None:
+        return ren_rates, cur_rates
+
+    cur_plan = ""
+    for r in range(hdr_row + 1, nrows):
+        c0 = re.sub(r"\s+", " ", clean(df.iloc[r, 0])).strip() if ncols > 0 else ""
+        if not c0:
+            continue
+        tier = _norm_tier_label(c0)
+        if tier:
+            if not cur_plan:
+                continue
+            c_amt = to_money(df.iloc[r, cur_col]) if cur_col < ncols else None
+            r_amt = to_money(df.iloc[r, ren_col]) if ren_col < ncols else None
+            if c_amt is not None and 50.0 <= c_amt <= 10000.0:
+                _register_plan_aliases(cur_rates, cur_plan, tier, c_amt)
+            if r_amt is not None and 50.0 <= r_amt <= 10000.0:
+                _register_plan_aliases(ren_rates, cur_plan, tier, r_amt)
+        else:
+            # Check if this non-tier label is a plan section header (e.g. "500 Deductible", "1700 Deductible - HDHP")
+            low = c0.lower()
+            if any(k in low for k in ("total", "page", "grand", "subtotal", "note:", "summary")):
+                cur_plan = ""
+                continue
+            if len(c0) >= 4 and not re.fullmatch(r"[\d.,$%+\-\s]+", c0):
+                cur_plan = c0
+
+    return ren_rates, cur_rates
+
+
 def parse_side_by_side_renewal_workbook(doc: Any) -> dict[str, Any]:
     """Deterministically extract renewal rates, current rates, and effective/termination dates
-    from multi-sheet carrier renewal workbooks (Layout A & Layout B).
+    from multi-sheet carrier renewal workbooks (Layout A, Layout B, and Layout C MAR).
     """
     ren_rates: dict[tuple[str, str], float] = {}
     cur_rates: dict[tuple[str, str], float] = {}
@@ -436,6 +493,13 @@ def parse_side_by_side_renewal_workbook(doc: Any) -> dict[str, Any]:
             continue
         df = getattr(tbl, "df", None)
         if df is None or df.shape[0] < 4 or df.shape[1] < 3:
+            continue
+
+        # Try Layout C (Insperity MAR Current Monthly Alloc. | New Monthly Alloc.)
+        c_ren, c_cur = _parse_mar_allocation_sheet(df)
+        if c_ren or c_cur:
+            ren_rates.update(c_ren)
+            cur_rates.update(c_cur)
             continue
 
         # Try Layout B (alternating CURRENT PLAN | RENEWAL PLAN columns) first

@@ -75,6 +75,9 @@ def split_full_name(full: str) -> tuple[str, str]:
     if not full:
         return "", ""
     if "," in full:
+        comma_parts = [p.strip() for p in full.split(",") if p.strip()]
+        if len(comma_parts) >= 3 and comma_parts[1].lower().strip(".") in SUFFIXES:
+            return " ".join(comma_parts[2:]).strip(), f"{comma_parts[0]} {comma_parts[1]}".strip()
         last, _, first = full.partition(",")
         return first.strip(), last.strip()
     parts = full.split(" ")

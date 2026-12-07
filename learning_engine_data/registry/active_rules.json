@@ -2320,7 +2320,7 @@
       "status": "PASS"
     },
     "created_at": "2026-10-28T15:50:29.085650",
-    "updated_at": "2026-12-07T16:12:04.949247",
+    "updated_at": "2026-12-07T16:43:36.899239",
     "compatibility": {
       "instruction_hashes": [
         "2a6a52b7874fb5faefd3b1a25603097723587b81c239fc2cdc3c8eed3421ad81"
@@ -2414,11 +2414,11 @@
         "RULE_10_GENDER_RESOLUTION"
       ],
       "promotion_eligible": true,
-      "last_verified_at": "2026-12-07T16:12:04.942430"
+      "last_verified_at": "2026-12-07T16:43:36.887257"
     },
     "promotion": {
       "mode": "auto_allowlisted",
-      "decision_ref": "verified_20261207_161204",
+      "decision_ref": "verified_20261207_164336",
       "reason": "Validated against Section 6 execution gates and Section 7 regression suite"
     },
     "usage": {
@@ -2454,7 +2454,7 @@
       "status": "PASS"
     },
     "created_at": "2026-10-28T15:50:29.105085",
-    "updated_at": "2026-12-07T16:12:04.980508",
+    "updated_at": "2026-12-07T16:43:36.930056",
     "compatibility": {
       "instruction_hashes": [
         "2a6a52b7874fb5faefd3b1a25603097723587b81c239fc2cdc3c8eed3421ad81"
@@ -2531,11 +2531,11 @@
         "RULE_09_DEPENDENT_DISPOSITION"
       ],
       "promotion_eligible": true,
-      "last_verified_at": "2026-12-07T16:12:04.942430"
+      "last_verified_at": "2026-12-07T16:43:36.888160"
     },
     "promotion": {
       "mode": "auto_allowlisted",
-      "decision_ref": "verified_20261207_161204",
+      "decision_ref": "verified_20261207_164336",
       "reason": "Validated against Section 6 execution gates and Section 7 regression suite"
     },
     "usage": {
@@ -2578,7 +2578,7 @@
       "status": "PASS"
     },
     "created_at": "2026-10-28T15:50:29.124349",
-    "updated_at": "2026-12-07T16:12:05.012384",
+    "updated_at": "2026-12-07T16:43:36.972432",
     "compatibility": {
       "instruction_hashes": [
         "2a6a52b7874fb5faefd3b1a25603097723587b81c239fc2cdc3c8eed3421ad81"
@@ -2670,11 +2670,11 @@
         "RULE_09_PART_TIME_EXCLUSION"
       ],
       "promotion_eligible": true,
-      "last_verified_at": "2026-12-07T16:12:04.942430"
+      "last_verified_at": "2026-12-07T16:43:36.888160"
     },
     "promotion": {
       "mode": "auto_allowlisted",
-      "decision_ref": "verified_20261207_161205",
+      "decision_ref": "verified_20261207_164336",
       "reason": "Validated against Section 6 execution gates and Section 7 regression suite"
     },
     "usage": {
@@ -2709,7 +2709,7 @@
       "status": "PASS"
     },
     "created_at": "2026-10-28T15:50:29.143900",
-    "updated_at": "2026-12-07T16:12:05.042725",
+    "updated_at": "2026-12-07T16:43:37.011147",
     "compatibility": {
       "instruction_hashes": [
         "2a6a52b7874fb5faefd3b1a25603097723587b81c239fc2cdc3c8eed3421ad81"
@@ -2782,11 +2782,11 @@
         "RULE_09_SUBSCRIBER_ROW_LINKS"
       ],
       "promotion_eligible": true,
-      "last_verified_at": "2026-12-07T16:12:04.942430"
+      "last_verified_at": "2026-12-07T16:43:36.888160"
     },
     "promotion": {
       "mode": "auto_allowlisted",
-      "decision_ref": "verified_20261207_161205",
+      "decision_ref": "verified_20261207_164337",
       "reason": "Validated against Section 6 execution gates and Section 7 regression suite"
     },
     "usage": {
@@ -2821,7 +2821,7 @@
       "status": "PASS"
     },
     "created_at": "2026-10-28T17:09:37.757118",
-    "updated_at": "2026-12-07T16:12:05.076540",
+    "updated_at": "2026-12-07T16:43:37.049626",
     "compatibility": {
       "instruction_hashes": [
         "2a6a52b7874fb5faefd3b1a25603097723587b81c239fc2cdc3c8eed3421ad81"
@@ -2895,11 +2895,11 @@
         "RULE_18_MATCH_PERCENTAGE_FORMATTING"
       ],
       "promotion_eligible": true,
-      "last_verified_at": "2026-12-07T16:12:04.942430"
+      "last_verified_at": "2026-12-07T16:43:36.888160"
     },
     "promotion": {
       "mode": "auto_allowlisted",
-      "decision_ref": "verified_20261207_161205",
+      "decision_ref": "verified_20261207_164337",
       "reason": "Validated against Section 6 execution gates and Section 7 regression suite"
     },
     "usage": {
@@ -2934,7 +2934,7 @@
       "status": "PASS"
     },
     "created_at": "2026-10-28T17:57:21.012296",
-    "updated_at": "2026-12-07T16:12:05.108869",
+    "updated_at": "2026-12-07T16:43:37.095305",
     "compatibility": {
       "instruction_hashes": [
         "2a6a52b7874fb5faefd3b1a25603097723587b81c239fc2cdc3c8eed3421ad81"
@@ -3009,11 +3009,11 @@
         "RULE_16_PREFERRED_NAME_MATCHING"
       ],
       "promotion_eligible": true,
-      "last_verified_at": "2026-12-07T16:12:04.942430"
+      "last_verified_at": "2026-12-07T16:43:36.888160"
     },
     "promotion": {
       "mode": "auto_allowlisted",
-      "decision_ref": "verified_20261207_161205",
+      "decision_ref": "verified_20261207_164337",
       "reason": "Validated against Section 6 execution gates and Section 7 regression suite"
     },
     "usage": {
@@ -3047,7 +3047,7 @@
       "status": "PASS"
     },
     "created_at": "2026-10-29T11:09:01.666013",
-    "updated_at": "2026-12-07T16:12:05.144219",
+    "updated_at": "2026-12-07T16:43:37.137321",
     "compatibility": {
       "instruction_hashes": [
         "2a6a52b7874fb5faefd3b1a25603097723587b81c239fc2cdc3c8eed3421ad81"
@@ -3121,11 +3121,11 @@
         "RULE_08_EXAMPLE_ROWS_FILTERED"
       ],
       "promotion_eligible": true,
-      "last_verified_at": "2026-12-07T16:12:04.942430"
+      "last_verified_at": "2026-12-07T16:43:36.888160"
     },
     "promotion": {
       "mode": "auto_allowlisted",
-      "decision_ref": "verified_20261207_161205",
+      "decision_ref": "verified_20261207_164337",
       "reason": "Validated against Section 6 execution gates and Section 7 regression suite"
     },
     "usage": {
@@ -3159,7 +3159,7 @@
       "status": "PASS"
     },
     "created_at": "2026-10-29T11:09:01.687639",
-    "updated_at": "2026-12-07T16:12:05.159617",
+    "updated_at": "2026-12-07T16:43:37.192546",
     "compatibility": {
       "instruction_hashes": [
         "2a6a52b7874fb5faefd3b1a25603097723587b81c239fc2cdc3c8eed3421ad81"
@@ -3235,11 +3235,11 @@
         "RULE_23_SUMMARY_PLAN_TABLE_COMPLETENESS"
       ],
       "promotion_eligible": true,
-      "last_verified_at": "2026-12-07T16:12:04.942430"
+      "last_verified_at": "2026-12-07T16:43:36.888160"
     },
     "promotion": {
       "mode": "auto_allowlisted",
-      "decision_ref": "verified_20261207_161205",
+      "decision_ref": "verified_20261207_164337",
       "reason": "Validated against Section 6 execution gates and Section 7 regression suite"
     },
     "usage": {
@@ -3273,7 +3273,7 @@
       "status": "PASS"
     },
     "created_at": "2026-10-29T13:24:05.525959",
-    "updated_at": "2026-12-07T16:12:05.200930",
+    "updated_at": "2026-12-07T16:43:37.266227",
     "compatibility": {
       "instruction_hashes": [
         "2a6a52b7874fb5faefd3b1a25603097723587b81c239fc2cdc3c8eed3421ad81"
@@ -3345,11 +3345,11 @@
         "RULE_29_INVOICE_PRESENCE_FALSE_POSITIVE"
       ],
       "promotion_eligible": true,
-      "last_verified_at": "2026-12-07T16:12:04.942430"
+      "last_verified_at": "2026-12-07T16:43:36.888160"
     },
     "promotion": {
       "mode": "auto_allowlisted",
-      "decision_ref": "verified_20261207_161205",
+      "decision_ref": "verified_20261207_164337",
       "reason": "Validated against Section 6 execution gates and Section 7 regression suite"
     },
     "usage": {
@@ -3382,7 +3382,7 @@
       "status": "PASS"
     },
     "created_at": "2026-10-29T13:24:05.543465",
-    "updated_at": "2026-12-07T16:12:05.229451",
+    "updated_at": "2026-12-07T16:43:37.320611",
     "compatibility": {
       "instruction_hashes": [
         "2a6a52b7874fb5faefd3b1a25603097723587b81c239fc2cdc3c8eed3421ad81"
@@ -3455,11 +3455,11 @@
         "RULE_09_PART_TIME_EXCLUSION"
       ],
       "promotion_eligible": true,
-      "last_verified_at": "2026-12-07T16:12:04.942430"
+      "last_verified_at": "2026-12-07T16:43:36.888160"
     },
     "promotion": {
       "mode": "auto_allowlisted",
-      "decision_ref": "verified_20261207_161205",
+      "decision_ref": "verified_20261207_164337",
       "reason": "Validated against Section 6 execution gates and Section 7 regression suite"
     },
     "usage": {
@@ -3492,7 +3492,7 @@
       "status": "PASS"
     },
     "created_at": "2026-11-02T12:00:30.051455",
-    "updated_at": "2026-12-07T16:12:05.262930",
+    "updated_at": "2026-12-07T16:43:37.359505",
     "compatibility": {
       "instruction_hashes": [
         "2a6a52b7874fb5faefd3b1a25603097723587b81c239fc2cdc3c8eed3421ad81"
@@ -3563,11 +3563,11 @@
         "RULE_29_INVOICE_PRESENCE_FALSE_POSITIVE"
       ],
       "promotion_eligible": true,
-      "last_verified_at": "2026-12-07T16:12:04.942430"
+      "last_verified_at": "2026-12-07T16:43:36.888160"
     },
     "promotion": {
       "mode": "auto_allowlisted",
-      "decision_ref": "verified_20261207_161205",
+      "decision_ref": "verified_20261207_164337",
       "reason": "Validated against Section 6 execution gates and Section 7 regression suite"
     },
     "usage": {
@@ -3600,7 +3600,7 @@
       "status": "PASS"
     },
     "created_at": "2026-11-02T12:00:30.099949",
-    "updated_at": "2026-12-07T16:12:05.295342",
+    "updated_at": "2026-12-07T16:43:37.432418",
     "compatibility": {
       "instruction_hashes": [
         "2a6a52b7874fb5faefd3b1a25603097723587b81c239fc2cdc3c8eed3421ad81"
@@ -3669,11 +3669,11 @@
         "RULE_06_CENSUS_CONSERVATION"
       ],
       "promotion_eligible": true,
-      "last_verified_at": "2026-12-07T16:12:04.942430"
+      "last_verified_at": "2026-12-07T16:43:36.888160"
     },
     "promotion": {
       "mode": "auto_allowlisted",
-      "decision_ref": "verified_20261207_161205",
+      "decision_ref": "verified_20261207_164337",
       "reason": "Validated against Section 6 execution gates and Section 7 regression suite"
     },
     "usage": {
@@ -3707,7 +3707,7 @@
       "status": "PASS"
     },
     "created_at": "2026-11-02T13:10:56.063185",
-    "updated_at": "2026-12-07T16:12:05.328441",
+    "updated_at": "2026-12-07T16:43:37.487493",
     "compatibility": {
       "instruction_hashes": [
         "2a6a52b7874fb5faefd3b1a25603097723587b81c239fc2cdc3c8eed3421ad81"
@@ -3781,11 +3781,11 @@
         "RULE_21_ELIGIBILITY_AND_DOB_CONFLICT"
       ],
       "promotion_eligible": true,
-      "last_verified_at": "2026-12-07T16:12:04.942430"
+      "last_verified_at": "2026-12-07T16:43:36.888160"
     },
     "promotion": {
       "mode": "auto_allowlisted",
-      "decision_ref": "verified_20261207_161205",
+      "decision_ref": "verified_20261207_164337",
       "reason": "Validated against Section 6 execution gates and Section 7 regression suite"
     },
     "usage": {

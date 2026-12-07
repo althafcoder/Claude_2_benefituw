@@ -122,3 +122,24 @@ def test_nsb_pub_alternating_multiplan_renewal_parser_and_90_day_guard():
     assert is_current_year_renewal_over_90_days(
         dt.date(2026, 6, 1), dt.date(2027, 5, 31), dt.date(2026, 11, 30)
     ) is True
+
+
+def test_insperity_mar_allocation_report_parses_current_and_renewal():
+    """Layout C (Insperity MAR): Current Monthly Alloc. + New Monthly Alloc."""
+    mar_df = pd.DataFrame([
+        ["MEDICAL ALLOCATION REPORT", "", "", "", "", "", ""],
+        ["", "Current\nMonthly\nAlloc.", "Current\nEmployee\nContr.", "Current\nClient", "", "", "New\nMonthly\nAlloc."],
+        ["500 Deductible", "", "", "", "", "", ""],
+        ["Employee Only", 1036.06, 0, 1036.06, "", "Employee Only", 1180.05],
+        ["Emp. + Spouse", 2168.56, 0, 2168.56, "", "Emp. + Spouse", 2471.30],
+        ["Emp. + Child", 1959.77, 0, 1959.77, "", "Emp. + Child", 2233.46],
+        ["Emp. + Family", 3201.33, 0, 3201.33, "", "Emp. + Family", 3647.96],
+    ])
+    doc = SimpleNamespace(tables=[SimpleNamespace(name="Sheet1", df=mar_df)])
+    parsed = parse_side_by_side_renewal_workbook(doc)
+    assert parsed["current_rates"][("500 Deductible", "EE")] == 1036.06
+    assert parsed["current_rates"][("500 Deductible", "ES")] == 2168.56
+    assert parsed["current_rates"][("500 Deductible", "EC")] == 1959.77
+    assert parsed["current_rates"][("500 Deductible", "FAM")] == 3201.33
+    assert parsed["renewal_rates"][("500 Deductible", "EE")] == 1180.05
+    assert parsed["renewal_rates"][("500 Deductible", "FAM")] == 3647.96

@@ -61,12 +61,14 @@
       "case_20261120_151037",
       "case_20261123_113428",
       "case_20261123_151051",
-      "case_20261207_150607"
+      "case_20261207_150607",
+      "case_20261207_163033",
+      "case_20261207_164032"
     ],
-    "occurrence_count": 15,
+    "occurrence_count": 21,
     "status": "ready_for_core_rule_fix",
     "first_seen_at": "2026-11-19T12:33:22.324805",
-    "last_seen_at": "2026-12-07T15:09:14.005073"
+    "last_seen_at": "2026-12-07T16:42:06.836756"
   },
   {
     "proposal_id": "shared_rule_repair_linkage_or_normalization",
@@ -116,11 +118,29 @@
     "generalized_fix": "Generalize root-cause handling for REGENERATE_WORKBOOK in shared pipeline code rather than relying on post-hoc patches.",
     "suggested_test": "tests/test_generalized_regression.py",
     "observed_case_ids": [
-      "case_20261207_150607"
+      "case_20261207_150607",
+      "case_20261207_163033",
+      "case_20261207_164032"
     ],
-    "occurrence_count": 3,
-    "status": "proposed",
+    "occurrence_count": 9,
+    "status": "ready_for_core_rule_fix",
     "first_seen_at": "2026-12-07T15:09:13.995516",
-    "last_seen_at": "2026-12-07T15:09:14.010788"
+    "last_seen_at": "2026-12-07T16:42:06.847834"
+  },
+  {
+    "proposal_id": "shared_rule_reconcile_eligibility_and_dob_conflict",
+    "action": "RECONCILE_ELIGIBILITY_AND_DOB_CONFLICT",
+    "target_module": "backend/comparator.py / backend/census_builder.py",
+    "target_function": "core_pipeline",
+    "generalized_fix": "Generalize root-cause handling for RECONCILE_ELIGIBILITY_AND_DOB_CONFLICT in shared pipeline code rather than relying on post-hoc patches.",
+    "suggested_test": "tests/test_generalized_regression.py",
+    "observed_case_ids": [
+      "case_20261207_163033",
+      "case_20261207_164032"
+    ],
+    "occurrence_count": 6,
+    "status": "ready_for_core_rule_fix",
+    "first_seen_at": "2026-12-07T16:33:55.547934",
+    "last_seen_at": "2026-12-07T16:42:06.844821"
   }
 ]

@@ -289,6 +289,7 @@ def run_pipeline(
                     roles["invoice"].append(cen_doc)
                 _ber_has_deps = any(
                     bool({"dep_first", "dep_last", "dep_full", "dep_dob"} & set(detect_header(t.df).columns))
+                    or bool(getattr(detect_header(t.df), "wide_deps", None))
                     for t in (getattr(cen_doc, "tables", None) or [])
                     if detect_header(t.df)
                 )
@@ -301,6 +302,26 @@ def run_pipeline(
                     roles["census"].remove(cen_doc)
                     log.info("      * Dedicated census files exist (%s); BER %s reserved for invoice-equivalent comparison",
                              [d.name for d in dedicated_censuses], cen_doc.name)
+        # Also check BERs already routed to roles["invoice"] (e.g. by Blueprint): if the dedicated
+        # census is employee-only while an invoice-routed BER carries dependent columns / wide_deps,
+        # include it in roles["census"] too so medical dependents and elections are never dropped.
+        if not _ded_has_deps:
+            for inv_doc in list(roles.get("invoice", [])):
+                if inv_doc in roles["census"]:
+                    continue
+                if re.search(r"(benefit.*enroll|enrollment([\s_\-]*report)?|\bber\b|benefit[\s_\-]*election)", inv_doc.name, re.I):
+                    _inv_ber_has_deps = any(
+                        bool({"dep_first", "dep_last", "dep_full", "dep_dob"} & set(detect_header(t.df).columns))
+                        or bool(getattr(detect_header(t.df), "wide_deps", None))
+                        for t in (getattr(inv_doc, "tables", None) or [])
+                        if detect_header(t.df)
+                    )
+                    if _inv_ber_has_deps:
+                        roles["census"].append(inv_doc)
+                        log.info(
+                            "      * Dedicated census files (%s) are employee-only; adding invoice-routed BER %s to census for medical dependents & elections",
+                            [d.name for d in dedicated_censuses], inv_doc.name,
+                        )
     elif not roles.get("invoice"):
         for cen_doc in list(roles.get("census", [])):
             if re.search(r"(benefit.*enroll|enrollment([\s_\-]*report)?|\bber\b|benefit[\s_\-]*election)", cen_doc.name, re.I):

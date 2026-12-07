@@ -363,6 +363,26 @@ def run_comparison(census: Census, invs: list[InvoiceRecord], renewal: Optional[
             return None, "unmapped"
         return renewal.rates.get((rp, tier)), "ok"
 
+    def current_rate_for(plan: str, tier: str, emp: Optional[Person] = None) -> Optional[float]:
+        """Look up the authoritative Current Monthly Rate from `renewal.current_rates` (e.g. MAR)
+        using the same plan linker / fuzzy matcher as `renewal_for()`.
+        """
+        if not renewal or not getattr(renewal, "current_rates", None) or tier not in ACTIVE_TIERS:
+            return None
+        p_clean = clean(plan)
+        rp = None
+        if p_clean and p_clean in plan_links:
+            rp = plan_links[p_clean].renewal_plan
+        if not rp and p_clean:
+            rp = _match_plan_against_renewal(p_clean, renewal)
+        if not rp and emp is not None and clean(getattr(emp, "plan", "")):
+            rp = _match_plan_against_renewal(emp.plan, renewal)
+        if not rp and not p_clean and len(renewal.plans) == 1:
+            rp = renewal.plans[0]
+        if not rp:
+            return None
+        return renewal.current_rates.get((rp, tier))
+
     def exc(cat: str, who: str, detail: str = ""):
         F.exceptions.append((cat, who, detail))
 
@@ -501,7 +521,24 @@ def run_comparison(census: Census, invs: list[InvoiceRecord], renewal: Optional[
                         inv.tier = _der_t
                         if _der_note:
                             rr.notes.append((_der_note, False))
-                rr.plan, rr.tier, rr.inv_premium = inv.plan or e.plan, eff_inv_tier, inv.premium
+                # Section 11.1A: when the census omitted coverage for an employee who matched an active
+                # medical BER/invoice row, populate the employee's canonical coverage tier from the BER.
+                if not cov and eff_inv_tier in ACTIVE_TIERS:
+                    e.coverage = eff_inv_tier
+                    cov = eff_inv_tier
+                # Section 19: when the BER/invoice reports $0 / missing total premium (e.g. EE-only
+                # contribution column on Insperity BER) and a MAR / current-rate schedule provides
+                # the authoritative Current Monthly Allocation rate, populate Invoice Premium from it.
+                eff_inv_prem = inv.premium
+                if (eff_inv_prem is None or eff_inv_prem <= 0) and renewal and getattr(renewal, "current_rates", None):
+                    _tier_for_cur = eff_inv_tier if eff_inv_tier in ACTIVE_TIERS else (cov if cov in ACTIVE_TIERS else tier_from_deps(e))
+                    _cur_rate = current_rate_for(inv.plan or e.plan, _tier_for_cur, emp=e)
+                    if _cur_rate is not None and _cur_rate > 0:
+                        eff_inv_prem = _cur_rate
+                        inv.premium = _cur_rate
+                        if e.premium is None or e.premium <= 0:
+                            e.premium = _cur_rate
+                rr.plan, rr.tier, rr.inv_premium = inv.plan or e.plan, eff_inv_tier, eff_inv_prem
                 if rr.plan and census_plan_raw:
                     F.plan_display_names.setdefault(rr.plan, census_plan_raw)
                 if "premium due" in (inv.status or "").lower():
