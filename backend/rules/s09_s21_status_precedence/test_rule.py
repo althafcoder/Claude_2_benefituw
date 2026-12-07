@@ -246,3 +246,75 @@ def test_sparse_pdf_and_legend_guards_block_fractured_schedule_a_rows():
     # Excel rows with real names are NOT blocked even if DOB/Gender missing
     excel_emp = SimpleNamespace(first="Elizabeth", last="Allen", dob=None, gender="")
     assert should_block_sparse_pdf_new_employee(excel_emp, source_ext=".xlsx", has_spreadsheet_employees=True) is False
+
+
+def test_non_medical_fsa_guard_and_wide_dep_backfill():
+    import pandas as pd
+    from datetime import date
+    from rules.s09_s21_status_precedence import (
+        is_strict_non_medical_plan,
+        reconcile_wide_dependents_and_non_medical_plans,
+    )
+
+    assert is_strict_non_medical_plan("Health FSA") is True
+    assert is_strict_non_medical_plan("Commuter Benefits") is True
+    assert is_strict_non_medical_plan("UHC Choice Plus PPO 500 (90%)") is False
+
+    # Simulate Agent-Python-First having only Slot 1 spouse + leaking Health FSA + Seasonal worker
+    sp = SimpleNamespace(first="Jason", last="Bjoralt", role="SP", dob=date(1981, 1, 21), zip="83687")
+    emp_fam = SimpleNamespace(
+        first="Meredith", last="Bjoralt", role="EE", coverage="FAM",
+        plan="UHC Choice Plus PPO 500 (90%)", zip="83687", premium=3201.33,
+        dependents=[sp], invoice_only=False, disposition="", eligibility_status="",
+    )
+    emp_fsa = SimpleNamespace(
+        first="Robert", last="Cochran", role="EE", coverage="EE",
+        plan="Health FSA", zip="20191", premium=100.0,
+        dependents=[], invoice_only=False, disposition="", eligibility_status="",
+    )
+    emp_seas = SimpleNamespace(
+        first="Connor", last="Tarbert", role="EE", coverage="",
+        plan="", zip="80126", premium=None,
+        dependents=[], invoice_only=False, disposition="", eligibility_status="",
+    )
+    census = SimpleNamespace(
+        employees=[emp_fam, emp_fsa, emp_seas],
+        people=[emp_fam, sp, emp_fsa, emp_seas],
+        excluded_employees=[],
+    )
+    cen_df = pd.DataFrame([
+        ["Employee Name", "Classification"],
+        ["BJORALT, MEREDITH", "Full Time"],
+        ["COCHRAN, ROBERT", "Full Time"],
+        ["TARBERT, CONNOR", "Seasonal"],
+    ])
+    ber_df = pd.DataFrame([
+        [
+            "Employee Name", "Coverage Type", "Coverage Option", "Coverage Level",
+            "Dependent Last Name", "Dependent First Name", "Dependent Gender", "Dependent Birth Date", "Relationship Desc",
+            "Dependent Last Name", "Dependent First Name", "Dependent Gender", "Dependent Birth Date", "Relationship Desc",
+        ],
+        [
+            "BJORALT, MEREDITH", "Choice Plus", "UHC Choice Plus PPO 500 (90%)", "Family",
+            "BJORALT", "JASON", "MALE", "01/21/1981", "Spouse",
+            "BJORALT", "NOAH", "MALE", "10/07/2010", "Child",
+        ],
+    ])
+    docs = [
+        SimpleNamespace(name="Employee Census.xlsx", ext=".xlsx", tables=[SimpleNamespace(name="Detail", df=cen_df)]),
+        SimpleNamespace(name="Benefit Enrollment Report.xlsx", ext=".xlsx", tables=[SimpleNamespace(name="Detail", df=ber_df)]),
+    ]
+    invs = [
+        SimpleNamespace(first="Meredith", last="Bjoralt", plan="UHC Choice Plus PPO 500 (90%)"),
+        SimpleNamespace(first="Robert", last="Cochran", plan="Health FSA"),
+    ]
+
+    stats = reconcile_wide_dependents_and_non_medical_plans(census, docs, invs)
+    assert stats["inv_non_med_removed"] == 1
+    assert stats["non_med_cleared"] == 1
+    assert stats["seasonal_excluded"] == 1
+    assert stats["wide_deps_added"] == 1
+    assert emp_fsa.plan == "" and emp_fsa.coverage == ""
+    assert emp_seas not in census.employees
+    assert len(emp_fam.dependents) == 2
+    assert any(d.first.upper() == "NOAH" and d.role == "CH" for d in emp_fam.dependents)

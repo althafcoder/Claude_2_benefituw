@@ -618,3 +618,215 @@ def should_block_sparse_pdf_new_employee(
         return True
 
     return False
+
+
+_STRICT_NON_MEDICAL_PLAN_RE = re.compile(
+    r"\b(health\s*fsa|medical\s*fsa|limited\s*purpose\s*fsa|dependent\s*care\s*fsa|"
+    r"flexible\s*spending|fsa|commuter\s*benefits?|adoption\s*assistance|"
+    r"educational\s*(?:reimbursement|assistance)|tuition\s*reimbursement|"
+    r"dental|vision|vsp|basic\s*life|voluntary\s*life|ad&?d|"
+    r"short\s*term\s*disability|long\s*term\s*disability|eap|employee\s*assistance)\b",
+    re.I,
+)
+_MEDICAL_PLAN_GUARD_RE = re.compile(
+    r"\b(ppo|hmo|epo|pos|hdhp|choice\s*plus|blue\s*care|blue\s*options|oamc|oap|oaepo|kaiser|medical)\b",
+    re.I,
+)
+
+
+def is_strict_non_medical_plan(plan: Any) -> bool:
+    """Return True if a plan name is strictly non-medical (e.g. Health FSA, Dental, Vision,
+    Commuter Benefit, Adoption Assistance) and NOT a medical plan."""
+    p = _s(plan)
+    if not p:
+        return False
+    if _MEDICAL_PLAN_GUARD_RE.search(p) and "fsa" not in p.lower():
+        return False
+    return bool(_STRICT_NON_MEDICAL_PLAN_RE.search(p))
+
+
+def reconcile_wide_dependents_and_non_medical_plans(
+    census: Any,
+    docs: list[Any],
+    invoice_records: list[Any] | None = None,
+) -> dict[str, int]:
+    """Deterministic post-build safeguard for Agent-Python-First and wide-format BERs:
+
+    1. Strip strictly non-medical plans (`Health FSA`, `Commuter Benefit`, `Adoption Assistance`,
+       `Educational Reimbursement`, etc.) from employee elections and invoice records so non-medical
+       accounts never inflate Enrolled Employees or create bogus SBC/Summary plan tables.
+    2. Exclude non-enrolled `Seasonal` employees (not actively billed on medical invoice) when a
+       spreadsheet census explicitly classifies them as `Seasonal` (Section 9.1).
+    3. Backfill missing horizontal multi-slot dependents (slots 2..N in wide-format BERs such as
+       Insperity Benefit Enrollment Reports) onto already-enrolled family-tier subscribers (`ES`,
+       `EC`, `EF`, `FAM`) whenever Agent-Python-First only extracted slot 1.
+    """
+    stats = {"non_med_cleared": 0, "inv_non_med_removed": 0, "seasonal_excluded": 0, "wide_deps_added": 0}
+    employees = getattr(census, "employees", None) or []
+    if not employees:
+        return stats
+
+    # 1. Clean strictly non-medical plans from invoice_records
+    if isinstance(invoice_records, list) and invoice_records:
+        orig_len = len(invoice_records)
+        invoice_records[:] = [
+            r for r in invoice_records
+            if not is_strict_non_medical_plan(getattr(r, "plan", "") or getattr(r, "raw_plan", ""))
+        ]
+        stats["inv_non_med_removed"] = orig_len - len(invoice_records)
+
+    # Active medical invoice subscriber keys (after stripping non-medical lines)
+    inv_keys: set[tuple[str, str]] = set()
+    for r in (invoice_records or []):
+        k = _norm_first_last(getattr(r, "first", ""), getattr(r, "last", ""))
+        if k[0] and k[1]:
+            inv_keys.add(k)
+
+    # 1B. Clean strictly non-medical plans from census employees
+    for e in employees:
+        if is_strict_non_medical_plan(getattr(e, "plan", "")):
+            e.plan = ""
+            if _s(getattr(e, "coverage", "")).upper() in ACTIVE_TIER_CODES:
+                e.coverage = ""
+            e.premium = None
+            stats["non_med_cleared"] += 1
+
+    # 2. Exclude non-enrolled Seasonal employees (not on active medical invoice)
+    seasonal_keys: set[tuple[str, str]] = set()
+    from classifier import body, detect_header
+    from utils import split_full_name
+
+    for d in (docs or []):
+        if str(getattr(d, "ext", "") or "").lower() not in (".xlsx", ".xlsm", ".xls", ".ods", ".csv"):
+            continue
+        for tbl in (getattr(d, "tables", None) or []):
+            df = getattr(tbl, "df", None)
+            if df is None or getattr(df, "empty", True):
+                continue
+            hdr = detect_header(df)
+            if not hdr:
+                continue
+            cols = hdr.columns
+            wc_col = cols.get("worker_category") or cols.get("employment_type")
+            if wc_col is None or not any(k in cols for k in ("full_name", "first_name", "last_name")):
+                continue
+            bdf = body(df, hdr)
+            for _, row in bdf.iterrows():
+                wc_v = _s(row.iloc[wc_col]).lower() if wc_col < len(row) else ""
+                if "seasonal" not in wc_v:
+                    continue
+                if "first_name" in cols and "last_name" in cols:
+                    fn = _s(row.iloc[cols["first_name"]]) if cols["first_name"] < len(row) else ""
+                    ln = _s(row.iloc[cols["last_name"]]) if cols["last_name"] < len(row) else ""
+                else:
+                    raw_n = _s(row.iloc[cols["full_name"]]) if cols["full_name"] < len(row) else ""
+                    fn, ln = split_full_name(raw_n) if raw_n else ("", "")
+                k = _norm_first_last(fn, ln)
+                if k[0] and k[1]:
+                    seasonal_keys.add(k)
+
+    if seasonal_keys:
+        to_rm: set[int] = set()
+        for e in list(employees):
+            if getattr(e, "invoice_only", False) or str(getattr(e, "disposition", "") or "").startswith("EXCLUDE_"):
+                continue
+            ek = _norm_first_last(getattr(e, "first", ""), getattr(e, "last", ""))
+            if ek in seasonal_keys and ek not in inv_keys and _s(getattr(e, "coverage", "")).upper() not in ACTIVE_TIER_CODES:
+                e.disposition = "EXCLUDE_PART_TIME"
+                e.eligibility_status = "EXCLUDE_PART_TIME"
+                excl = getattr(census, "excluded_employees", None)
+                if isinstance(excl, list) and e not in excl:
+                    excl.append(e)
+                to_rm.add(id(e))
+                for dep in list(getattr(e, "dependents", None) or []):
+                    to_rm.add(id(dep))
+                stats["seasonal_excluded"] += 1
+        if to_rm:
+            if hasattr(census, "people") and isinstance(census.people, list):
+                census.people = [p for p in census.people if id(p) not in to_rm]
+            if not isinstance(getattr(type(census), "employees", None), property):
+                census.employees = [e for e in census.employees if id(e) not in to_rm]
+            employees = getattr(census, "employees", None) or []
+
+    # 3. Backfill missing horizontal multi-slot wide dependents (slots 2..N) from wide-format BER/census sheets
+    wide_docs = []
+    for d in (docs or []):
+        if str(getattr(d, "ext", "") or "").lower() not in (".xlsx", ".xlsm", ".xls", ".ods", ".csv"):
+            continue
+        has_multi_wide = any(
+            len(getattr(detect_header(t.df), "wide_deps", None) or {}) >= 2
+            for t in (getattr(d, "tables", None) or [])
+            if getattr(t, "df", None) is not None and not getattr(t.df, "empty", True) and detect_header(t.df)
+        )
+        if has_multi_wide:
+            wide_docs.append(d)
+
+    if wide_docs and employees:
+        from census_builder import build_census
+        det_census, _ = build_census(wide_docs)
+        det_by_key: dict[tuple[str, str], Any] = {}
+        for de in (getattr(det_census, "employees", None) or []):
+            if not getattr(de, "dependents", None):
+                continue
+            dk = _norm_first_last(getattr(de, "first", ""), getattr(de, "last", ""))
+            if dk[0] and dk[1]:
+                det_by_key[dk] = de
+
+        for emp in employees:
+            cov = _s(getattr(emp, "coverage", "")).upper()
+            if cov not in ("ES", "EC", "EF", "FAM") and not getattr(emp, "dependents", None):
+                continue
+            ek = _norm_first_last(getattr(emp, "first", ""), getattr(emp, "last", ""))
+            det_emp = det_by_key.get(ek)
+            if not det_emp:
+                continue
+            existing_deps = list(getattr(emp, "dependents", None) or [])
+            existing_keys = {
+                _norm_first_last(getattr(d, "first", ""), getattr(d, "last", ""))
+                for d in existing_deps
+            }
+            existing_dobs = {
+                (getattr(d, "dob", None), _s(getattr(d, "role", "")).upper())
+                for d in existing_deps
+                if getattr(d, "dob", None) is not None
+            }
+            added_for_emp = []
+            for det_dep in (getattr(det_emp, "dependents", None) or []):
+                dk = _norm_first_last(getattr(det_dep, "first", ""), getattr(det_dep, "last", ""))
+                d_dob = getattr(det_dep, "dob", None)
+                d_role = _s(getattr(det_dep, "role", "")).upper()
+                if dk in existing_keys:
+                    continue
+                if d_dob is not None and (d_dob, d_role) in existing_dobs:
+                    # Only treat as same dependent if first name also shares prefix (avoid collapsing twins!)
+                    if any(
+                        getattr(ed, "dob", None) == d_dob
+                        and _norm_first_last(getattr(ed, "first", ""), getattr(ed, "last", ""))[0][:3] == dk[0][:3]
+                        for ed in existing_deps
+                    ):
+                        continue
+                det_dep.employee = emp
+                det_dep.coverage = cov or getattr(det_dep, "coverage", "")
+                det_dep.plan = getattr(emp, "plan", "") or getattr(det_dep, "plan", "")
+                if not _s(getattr(det_dep, "zip", "")) and _s(getattr(emp, "zip", "")):
+                    det_dep.zip = emp.zip
+                emp.dependents.append(det_dep)
+                existing_deps.append(det_dep)
+                existing_keys.add(dk)
+                if d_dob is not None:
+                    existing_dobs.add((d_dob, d_role))
+                added_for_emp.append(det_dep)
+                stats["wide_deps_added"] += 1
+
+            if added_for_emp and hasattr(census, "people") and isinstance(census.people, list):
+                # Insert right after the employee's last existing dependent (or right after the employee)
+                anchor_ids = {id(emp)} | {id(d) for d in existing_deps if d not in added_for_emp}
+                insert_at = len(census.people)
+                for idx_p in range(len(census.people) - 1, -1, -1):
+                    if id(census.people[idx_p]) in anchor_ids:
+                        insert_at = idx_p + 1
+                        break
+                for offset, nd in enumerate(added_for_emp):
+                    census.people.insert(insert_at + offset, nd)
+
+    return stats

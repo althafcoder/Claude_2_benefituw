@@ -24,7 +24,7 @@
     "status": "PASS"
   },
   "created_at": "2026-10-28T17:09:37.757118",
-  "updated_at": "2026-12-07T16:43:37.049626",
+  "updated_at": "2026-12-07T18:27:25.531579",
   "compatibility": {
     "instruction_hashes": [
       "2a6a52b7874fb5faefd3b1a25603097723587b81c239fc2cdc3c8eed3421ad81"
@@ -98,11 +98,11 @@
       "RULE_18_MATCH_PERCENTAGE_FORMATTING"
     ],
     "promotion_eligible": true,
-    "last_verified_at": "2026-12-07T16:43:36.888160"
+    "last_verified_at": "2026-12-07T18:27:25.308599"
   },
   "promotion": {
     "mode": "auto_allowlisted",
-    "decision_ref": "verified_20261207_164337",
+    "decision_ref": "verified_20261207_182725",
     "reason": "Validated against Section 6 execution gates and Section 7 regression suite"
   },
   "usage": {

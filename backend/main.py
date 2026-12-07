@@ -525,7 +525,10 @@ def run_pipeline(
     # 4.1B Deterministic Section 9.1 Authoritative Active FT/PT Roster Filter (applies to both
     # deterministic and Agent-Python-First builds; preserves billed invoice subscribers & email new hires).
     if census and census.employees:
-        from rules.s09_s21_status_precedence import filter_absent_from_authoritative_ft_pt_roster
+        from rules.s09_s21_status_precedence import (
+            filter_absent_from_authoritative_ft_pt_roster,
+            reconcile_wide_dependents_and_non_medical_plans,
+        )
         from census_builder import recalculate_row_numbers
         _auth_removed = filter_absent_from_authoritative_ft_pt_roster(census, docs, invoice_records)
         if _auth_removed:
@@ -533,6 +536,14 @@ def run_pipeline(
             log.info(
                 "      * Section 9.1 authoritative FT/PT active roster excluded %d inactive/unlisted employee(s): %s",
                 len(_auth_removed), ", ".join(_auth_removed[:12]),
+            )
+        _wd_stats = reconcile_wide_dependents_and_non_medical_plans(census, docs, invoice_records)
+        if any(_wd_stats.values()):
+            recalculate_row_numbers(census)
+            log.info(
+                "      * Section 9/17 wide-dep & non-medical reconciliation: wide_deps_added=%d, non_med_cleared=%d, inv_non_med_removed=%d, seasonal_excluded=%d",
+                _wd_stats["wide_deps_added"], _wd_stats["non_med_cleared"],
+                _wd_stats["inv_non_med_removed"], _wd_stats["seasonal_excluded"],
             )
 
     # 4.2 Authoritative Population Controls (Test/Placeholder rows + Agent-identified excluded/terminated employees)

@@ -120,12 +120,14 @@
     "observed_case_ids": [
       "case_20261207_150607",
       "case_20261207_163033",
-      "case_20261207_164032"
+      "case_20261207_164032",
+      "case_20261207_171856",
+      "case_20261207_182606"
     ],
-    "occurrence_count": 9,
+    "occurrence_count": 15,
     "status": "ready_for_core_rule_fix",
     "first_seen_at": "2026-12-07T15:09:13.995516",
-    "last_seen_at": "2026-12-07T16:42:06.847834"
+    "last_seen_at": "2026-12-07T18:26:25.681120"
   },
   {
     "proposal_id": "shared_rule_reconcile_eligibility_and_dob_conflict",
@@ -142,5 +144,21 @@
     "status": "ready_for_core_rule_fix",
     "first_seen_at": "2026-12-07T16:33:55.547934",
     "last_seen_at": "2026-12-07T16:42:06.844821"
+  },
+  {
+    "proposal_id": "shared_rule_resolve_multi_column_gender",
+    "action": "RESOLVE_MULTI_COLUMN_GENDER",
+    "target_module": "backend/utils.py",
+    "target_function": "resolve_gender_candidates",
+    "generalized_fix": "Refine multi-column gender candidate resolution in utils.resolve_gender_candidates().",
+    "suggested_test": "tests/test_generalized_regression.py",
+    "observed_case_ids": [
+      "case_20261207_171856",
+      "case_20261207_182606"
+    ],
+    "occurrence_count": 6,
+    "status": "ready_for_core_rule_fix",
+    "first_seen_at": "2026-12-07T17:19:14.104467",
+    "last_seen_at": "2026-12-07T18:26:25.678601"
   }
 ]
