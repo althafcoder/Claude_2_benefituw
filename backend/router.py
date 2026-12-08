@@ -135,8 +135,8 @@ def normalize_state(text: str, *, allow_unqualified_full_name: bool = True) -> O
     if m_zip and m_zip.group(1).upper() in US_STATES:
         return m_zip.group(1).upper()
 
-    # 3. Standard 'City, ST' or ', ST 12345' (anchored so ', Suite IN ...' is not misread)
-    for m_comma in re.finditer(r",\s*([A-Za-z]{2})(?=\s+\d{5}\b|\s*$|\s*,|\s*\))", text_clean):
+    # 3. Standard 'City, ST' or ', ST 12345' (also tolerates 4-digit typo ZIP like 'Port Clinton, OH 4352')
+    for m_comma in re.finditer(r",\s*([A-Za-z]{2})(?=\s+\d{4,5}\b|\s*$|\s*,|\s*\))", text_clean):
         cand = m_comma.group(1).upper()
         if cand in US_STATES:
             return cand

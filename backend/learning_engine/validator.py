@@ -1477,6 +1477,7 @@ class UnderwritingValidator:
             ("bob", "smith"), ("dan", "smith"), ("danielle", "smith"),
             ("bruce", "wayne"), ("jack", "wayne"),
             ("peter", "parker"), ("marco", "russo sr"), ("marco", "russo jr"),
+            ("johnny", "doe"), ("baby", "doe"), ("junior", "doe"),
         }
         leaked_example_rows = []
         if census:

@@ -370,9 +370,124 @@ def _parse_peo_health_employee_roster(doc: RawDoc) -> tuple[dict, dict[str, str]
     return emp_rates, plan_map, ren_rates, cur_rates, eff_date
 
 
+def _parse_carrier_enrollment_detail_roster(doc: RawDoc) -> tuple[dict, dict[str, str], dict, dict, Optional[date]]:
+    """Deterministically extract carrier Renewal 'Employee Enrollment Detail and Funding Rates'
+    tables (e.g. Medical Mutual / COSE MEWA) that show each enrolled employee's medical Contract
+    Type, Current Rate, and New (Renewal) Rate alongside Dental/Vision/Total columns.
+
+    Strictly isolates the Medical column group (ignoring Dental, Vision, and Combined Totals).
+    Returns ``(employee_rates, plan_mapping, renewal_rates, current_rates, effective_date)``.
+    """
+    emp_rates: dict = {}
+    plan_map: dict[str, str] = {}
+    ren_rates: dict[tuple[str, str], float] = {}
+    cur_rates: dict[tuple[str, str], float] = {}
+    eff_date: Optional[date] = None
+
+    text = doc.text or ""
+    if not re.search(r"\bemployee\s+enrollment\s+detail\b", text, re.I):
+        return emp_rates, plan_map, ren_rates, cur_rates, eff_date
+
+    # Effective / Renewal date (e.g. "Renewal Date : 02/01/2027")
+    m_eff = re.search(r"Renewal\s+Date\s*[:\-]?\s*(\d{1,2}/\d{1,2}/\d{4})", text, re.I)
+    if m_eff:
+        eff_date = parse_date(m_eff.group(1))
+
+    # Parse carrier Contract Type(s) legend dynamically (e.g. "FCN - Family", "S - Employee")
+    contract_map: dict[str, str] = {
+        "S": "EE", "EE": "EE", "EO": "EE", "EMP": "EE",
+        "ES": "ES", "SP": "ES", "EC": "EC", "CH": "EC",
+        "FCN": "FAM", "FAM": "FAM", "EF": "FAM", "F": "FAM",
+    }
+    m_leg = re.search(r"Contract\s+Type\(s\)(.{0,400})", text, re.I | re.S)
+    if m_leg:
+        for code_raw, desc_raw in re.findall(r"\b([A-Z0-9]{1,6})\s*[\-–:]\s*([A-Za-z][A-Za-z \+/()]{2,30})", m_leg.group(1)):
+            mapped = std_coverage(desc_raw)
+            if mapped in _TIERS:
+                contract_map[code_raw.strip().upper()] = mapped
+
+    # Identify current medical plan name from renewal text (when a single current plan is shown)
+    cur_plan = ""
+    for pat in (
+        r"Select\s+an\s+Alternate\s+Plan\s+option\s+for\s+([A-Za-z0-9][A-Za-z0-9 \-/]{3,45}?)(?:\.|\n|$)",
+        r"([A-Z]{2,6}\s+[0-9A-Za-z\-/]{3,25}(?:\s+RX)?)\s+\$[0-9,]+\.[0-9]{2}\s+Current\b",
+        r"EVALUATE\s+YOUR\s+PLAN\s+([A-Z]{2,6}\s+[0-9A-Za-z\-/]{3,25}(?:\s+RX)?)\s+IN[\-\s]NETWORK",
+    ):
+        m_p = re.search(pat, text, re.I)
+        if m_p:
+            cand = clean(m_p.group(1))
+            if cand and not re.search(r"\b(dental|vision|life)\b", cand, re.I):
+                cur_plan = cand
+                break
+
+    _STOP_RE = re.compile(r"^(?:total|sub\s*total|grand\s+total|contract\s+type|final\s+billed|all\s+funding|actual\s+monthly|dental\s+and\s+vision|a\s+\$)", re.I)
+
+    for t in (doc.tables or []):
+        df = t.df
+        if df is None or len(df) < 4 or df.shape[1] < 8:
+            continue
+        # Locate group-banner row containing both "Census" and "Medical"
+        grp_row_idx = None
+        med_col = None
+        for r_i in range(min(5, len(df))):
+            row_vals = [clean(v) for v in df.iloc[r_i].tolist()]
+            row_low = [v.lower() for v in row_vals]
+            if any("census" in v for v in row_low) and any("medical" in v for v in row_low):
+                grp_row_idx = r_i
+                med_col = next(idx for idx, v in enumerate(row_low) if "medical" in v)
+                break
+        if grp_row_idx is None or med_col is None or med_col + 2 >= df.shape[1]:
+            continue
+
+        # Data rows start after the sub-header row (grp_row_idx + 2)
+        for r_i in range(grp_row_idx + 1, len(df)):
+            row = [clean(v) for v in df.iloc[r_i].tolist()]
+            raw_name = row[0] if row else ""
+            if not raw_name or _STOP_RE.match(raw_name):
+                continue
+            # Skip rotated/reversed sub-header row (e.g. 'emaN\neeyolpmE')
+            if any(tok in raw_name.lower() for tok in ("eman", "eeyolpme", "employee name", "contract")):
+                continue
+            c_code = (row[med_col] if med_col < len(row) else "").strip().upper()
+            tier = contract_map.get(c_code) or std_coverage(c_code)
+            cur_prem = to_money(row[med_col + 1] if med_col + 1 < len(row) else "")
+            ren_prem = to_money(row[med_col + 2] if med_col + 2 < len(row) else "")
+            if tier not in _TIERS or cur_prem is None or cur_prem <= 0:
+                continue
+
+            fn, ln = split_full_name(raw_name)
+            if not fn or not ln:
+                continue
+            gender = (row[1].strip().upper()[:1] if len(row) > 1 and row[1].strip().upper()[:1] in ("M", "F") else "")
+            norm_name = re.sub(r"[^a-z]", "", f"{fn}{ln}".lower())
+            if not norm_name:
+                continue
+            emp_rates[norm_name] = {
+                "raw_name": raw_name,
+                "first": fn,
+                "last": ln,
+                "gender": gender,
+                "tier": tier,
+                "raw_tier": c_code,
+                "current_plan": cur_plan,
+                "current_premium": round(float(cur_prem), 2),
+                "renewal_plan": cur_plan,
+                "renewal_premium": round(float(ren_prem), 2) if ren_prem is not None else None,
+                "source": doc.name,
+            }
+            if cur_plan:
+                plan_map[cur_plan] = cur_plan
+                cur_rates[(cur_plan, tier)] = round(float(cur_prem), 2)
+                if ren_prem is not None and ren_prem > 0:
+                    ren_rates[(cur_plan, tier)] = round(float(ren_prem), 2)
+
+    return emp_rates, plan_map, ren_rates, cur_rates, eff_date
+
+
 def build_invoice_docs_from_renewal_rosters(ren_docs: list[RenewalDoc]) -> list[InvoiceDoc]:
-    """Convert PEO renewal documents that include a member-level current-period Health Employee
-    Roster into invoice-equivalent `InvoiceDoc` objects (Section 11.1A / 11.4)."""
+    """Convert renewal documents that include a member-level current-period medical enrollment
+    roster (PEO Health Employee Roster or Carrier Employee Enrollment Detail) into
+    invoice-equivalent `InvoiceDoc` objects (Section 11.1A / 11.4)."""
     out: list[InvoiceDoc] = []
     for rd in ren_docs or []:
         emp_rates = getattr(rd, "employee_rates", None) or {}
@@ -383,7 +498,7 @@ def build_invoice_docs_from_renewal_rosters(ren_docs: list[RenewalDoc]) -> list[
             cur_plan = clean(rec.get("current_plan"))
             cur_prem = rec.get("current_premium")
             raw_name = clean(rec.get("raw_name"))
-            if not raw_name or not cur_plan or cur_prem is None or float(cur_prem) <= 0:
+            if not raw_name or cur_prem is None or float(cur_prem) <= 0:
                 continue
             fn = clean(rec.get("first"))
             ln = clean(rec.get("last"))
@@ -394,6 +509,7 @@ def build_invoice_docs_from_renewal_rosters(ren_docs: list[RenewalDoc]) -> list[
                 first=fn,
                 last=ln,
                 raw_name=raw_name,
+                gender=clean(rec.get("gender")),
                 tier=tier,
                 plan=cur_plan,
                 raw_plan=cur_plan,
@@ -442,6 +558,22 @@ def parse_renewal(doc: RawDoc) -> RenewalDoc:
             "Extracted %d member-level current+renewal medical roster row(s) (eff=%s) from %s",
             len(peo_emp_rates), rd.effective, doc.name,
         )
+
+    # 0b. Deterministic Carrier Renewal 'Employee Enrollment Detail and Funding Rates' parser
+    #     (e.g. Medical Mutual / COSE MEWA: isolates Medical Contract Type, Current Rate, New Rate)
+    if not rd.employee_rates:
+        car_emp_rates, car_plan_map, car_ren_rates, car_cur_rates, car_eff = _parse_carrier_enrollment_detail_roster(doc)
+        if car_emp_rates:
+            rd.employee_rates.update(car_emp_rates)
+            rd.plan_mapping.update(car_plan_map)
+            rd.rates.update(car_ren_rates)
+            rd.current_rates.update(car_cur_rates)
+            if car_eff:
+                rd.effective = car_eff
+            log.info(
+                "Extracted %d carrier renewal Employee Enrollment Detail medical row(s) (eff=%s) from %s",
+                len(car_emp_rates), rd.effective, doc.name,
+            )
 
     has_structured_composite = False
     if (doc.text or "").strip():

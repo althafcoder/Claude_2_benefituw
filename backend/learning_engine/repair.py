@@ -779,6 +779,7 @@ class RepairEngine:
                     ("bob", "smith"), ("dan", "smith"), ("danielle", "smith"),
                     ("bruce", "wayne"), ("jack", "wayne"),
                     ("peter", "parker"), ("marco", "russo sr"), ("marco", "russo jr"),
+                    ("john", "doe"), ("jane", "doe"), ("johnny", "doe"), ("baby", "doe"), ("junior", "doe"),
                 }
                 removed_ids = set()
                 for p in list(census.people):

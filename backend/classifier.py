@@ -485,7 +485,7 @@ ROLE_FILENAME = [
     ("payroll", r"(payroll|wage|earnings|(?:^|[_\-\s])schedule[_\-\s]*a\b)"),
     ("invoice", r"(invoice|inv[_\-\s]|billing|bill[_\-\s]|statement|premium\s*bill)"),
     ("renewal", r"(renewal|renew|rate\s*(sheet|pass|card)|proposal|\bmar[_\-\s]*report|medical[_\-\s]*allocation|financial[_\-\s]*stewardship|schedule[_\-\s]*b\b)"),
-    ("ghq", r"(ghq|group\s*health\s*questionnaire|questionnaire)"),
+    ("ghq", r"(ghq|group\s*health\s*questionn?aire|questionn?aire)"),
     ("rfp", r"(rfp|request\s*for\s*proposal|mail|email|submission|inbox|application)"),
     ("census", r"(census|roster|enroll|eligib|employee|dependent|demographic)"),
     ("plan_design", r"(plan[_\-\s]*design|group[_\-\s]*identification[_\-\s]*key|summary[_\-\s]*of[_\-\s]*benefits?|sbc\b|benefit[_\-\s]*summary|\bplan\b.*(buy\s*up|base)|(buy\s*up|base)\s*plan)"),

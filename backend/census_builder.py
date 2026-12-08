@@ -921,10 +921,10 @@ def _parse_table(
         if not non_empty:
             continue
 
-        # Skip unnumbered leading template/example rows above sequential row #1
+        # Skip unnumbered or zero-indexed leading template/example rows above sequential row #1
         if _seq_start_pos is not None and _row_pos < _seq_start_pos:
             _idx_cell = clean(series.iloc[_seq_col]) if (_seq_col is not None and _seq_col < len(series)) else ""
-            if not re.fullmatch(r"\d+(?:\.0+)?", _idx_cell):
+            if not (re.fullmatch(r"\d+(?:\.0+)?", _idx_cell) and int(float(_idx_cell)) >= 1):
                 continue
 
         # Universal structural guard #2: skip instructional / form-prompt sub-header rows
@@ -2493,6 +2493,7 @@ NON_CENSUS_SHEET_NAMES = {
 }
 
 _TEMPLATE_EXAMPLE_PERSONAS = {
+    ("john", "doe"), ("jane", "doe"), ("johnny", "doe"), ("baby", "doe"), ("junior", "doe"),
     ("bob", "smith"), ("dan", "smith"), ("danielle", "smith"),
     ("bruce", "wayne"), ("jack", "wayne"),
     ("peter", "parker"), ("cindy", "parker"), ("caden", "parker"),
@@ -2529,15 +2530,24 @@ def _is_non_census_or_example_sheet(tname: str, df: pd.DataFrame) -> bool:
         return False
     persona_hits = 0
     placeholder_plan_hits = 0
+    real_person_rows = 0
     for _, series in b_df.head(35).iterrows():
         r = _Row(hdr, series)
         fn, ln = _names(r)
-        if fn and ln and (fn.strip().lower(), ln.strip().lower()) in _TEMPLATE_EXAMPLE_PERSONAS:
+        is_persona = bool(fn and ln and (fn.strip().lower(), ln.strip().lower()) in _TEMPLATE_EXAMPLE_PERSONAS)
+        if is_persona:
             persona_hits += 1
         p_val = r.t("plan").strip().lower() if "plan" in hdr.columns else ""
-        if p_val in _PLACEHOLDER_PLANS or _PLACEHOLDER_PLAN_RE.search(p_val):
+        is_ph_plan = bool(p_val and (p_val in _PLACEHOLDER_PLANS or _PLACEHOLDER_PLAN_RE.search(p_val)))
+        if is_ph_plan:
             placeholder_plan_hits += 1
-    if persona_hits >= 2 or placeholder_plan_hits >= 2 or (persona_hits >= 1 and placeholder_plan_hits >= 1):
+        if fn and ln and not is_persona and not is_ph_plan:
+            real_person_rows += 1
+    # Only skip the ENTIRE sheet as an example tab if it is NOT a real census sheet with an inline
+    # Example: header block above real employees (e.g. John/Jane/Johnny Doe followed by real rows).
+    if real_person_rows == 0 and (
+        persona_hits >= 2 or placeholder_plan_hits >= 2 or (persona_hits >= 1 and placeholder_plan_hits >= 1)
+    ):
         log.info("Skipping template example/sample sheet '%s' (persona_hits=%d, placeholder_plans=%d)",
                  tname, persona_hits, placeholder_plan_hits)
         return True

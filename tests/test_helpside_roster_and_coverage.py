@@ -167,3 +167,64 @@ def test_stacked_ghq_table_extracts_address_and_phone_without_label_leak():
     assert "medicalcarrier" not in pairs
     assert _is_garbage_val("Dental / Vision")
     assert _is_garbage_val("Years In")
+
+
+def test_zero_indexed_example_row_above_seq_1_is_filtered():
+    from census_builder import build_census
+
+    rows = [
+        ["", "Relationship", "First Name", "Last Name", "Gender", "DOB", "Home Zip Code", "Medical Coverage Type", "Current Medical Plan"],
+        ["", "Example:", "", "", "", "", "", "", ""],
+        ["", "Employee", "John", "Doe", "M", "02/15/1973", "32789", "FAM", "Plan ABC"],
+        ["", "Spouse", "Jane", "Doe", "F", "08/28/1975", "", "", ""],
+        ["0", "Child", "Johnny", "Doe", "M", "12/25/2011", "", "", ""],
+        ["1", "Employee", "Brandon", "Graves", "M", "02/27/1981", "61802", "FAM", "PPO 30-2500 RX"],
+        ["2", "Employee", "Lillian", "Grogean", "F", "07/23/1999", "43204", "EE", "PPO 30-2500 RX"],
+        ["3", "Employee", "Thomas", "Weilbacher", "M", "10/27/1979", "44140", "FAM", "PPO 30-2500 RX"],
+        ["4", "Employee", "Mimi", "Clark", "F", "01/28/1982", "95762", "Decline", ""],
+    ]
+    doc = RawDoc(path=Path("Legacy_Census.xlsx"), ext=".xlsx", text="", tables=[RawTable(name="Census", df=pd.DataFrame(rows))])
+    census, _ = build_census([doc])
+    names = [p.display for p in census.people]
+    assert "Johnny Doe" not in names
+    assert "John Doe" not in names
+    assert "Jane Doe" not in names
+    assert len(census.employees) == 4
+
+
+def test_carrier_enrollment_detail_roster_isolates_medical_and_builds_invoice_doc():
+    df = pd.DataFrame([
+        ["Census Information"] + [""] * 15,
+        ["County : OTTAWA   SIC : 8742   Number of Enrollees : 3"] + [""] * 15,
+        ["Census", "", "", "", "", "", "Medical and Drug", "", "", "Dental", "", "", "Vision", "", "", "Total"],
+        ["emaN\neeyolpmE", "xeS", "egA", "esuopS", "speD", "deM", "epyt", "tnerruC", "weN", "epyt", "tnerruC", "weN", "epyt", "tnerruC", "weN", "latot"],
+        ["GRAVES, BRANDON", "M", "45", "46", "4", "", "FCN", "$1,693.65", "$1,909.68", "FCN", "$145.50", "$152.76", "FCN", "$25.52", "$29.07", "$1,864.67"],
+        ["GROGEAN, LILLIAN", "F", "27", "", "0", "", "S", "$564.55", "$636.56", "S", "$41.69", "$43.77", "S", "$8.10", "$9.23", "$614.34"],
+        ["WEILBACHER, THOMAS", "M", "47", "43", "1", "", "FCN", "$1,693.65", "$1,909.68", "FCN", "$145.50", "$152.76", "FCN", "$25.52", "$29.07", "$1,864.67"],
+        ["Total Funding Amount", "", "", "", "", "", "", "$3,951.85", "$4,455.92", "", "$332.69", "$349.29", "", "$59.14", "$67.37", "$4,343.68"],
+    ])
+    doc = RawDoc(
+        path=Path("Legacy Renewal.pdf"),
+        ext=".pdf",
+        text=(
+            "EMPLOYEE ENROLLMENT DETAIL AND FUNDING RATES\n"
+            "Renewal Date : 02/01/2027\n"
+            "Select an Alternate Plan option for PPO 30-2500 RX.\n"
+            "Contract Type(s)\nFCN - Family\nS - Employee\n"
+        ),
+        tables=[RawTable(name="p10_t1", df=df)],
+    )
+    rd = parse_renewal(doc)
+    assert rd.effective == dt.date(2027, 2, 1)
+    assert len(rd.employee_rates) == 3
+    assert rd.employee_rates["brandongraves"]["tier"] == "FAM"
+    assert rd.employee_rates["brandongraves"]["current_premium"] == pytest.approx(1693.65)
+    assert rd.employee_rates["brandongraves"]["renewal_premium"] == pytest.approx(1909.68)
+    assert rd.employee_rates["lilliangrogean"]["tier"] == "EE"
+    assert rd.employee_rates["lilliangrogean"]["current_premium"] == pytest.approx(564.55)
+
+    inv_docs = build_invoice_docs_from_renewal_rosters([rd])
+    assert len(inv_docs) == 1
+    assert len(inv_docs[0].records) == 3
+    assert {r.plan for r in inv_docs[0].records} == {"PPO 30-2500 RX"}
+
