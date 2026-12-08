@@ -35,7 +35,7 @@ _CONNECTORS = re.compile(r"^(?:\W|\bor\b|\band\b|\bis\b|\bfor\b)+", re.I)
 
 def _clean(v) -> str:
     s = "" if v is None else str(v).strip()
-    if s.lower() in ("nan", "none", "nat"):
+    if s.lower() in ("nan", "none", "nat", "na", "n/a"):
         return ""
     # Excel often renders integer codes as floats (1.0 / 0.0)
     if re.fullmatch(r"-?\d+\.0+", s):
@@ -61,6 +61,8 @@ def parse_header_legend(label: str) -> dict[str, str]:
 
 def _llm_enabled() -> bool:
     if os.getenv("CENSUS_DISABLE_LLM_VALUE_MAP", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    if os.getenv("USE_LLM_FALLBACK", "").strip().lower() in ("0", "false", "no"):
         return False
     key = os.getenv("ANTHROPIC_API_KEY", "")
     return bool(key) and not key.startswith("sk-ant-test")

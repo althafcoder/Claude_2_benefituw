@@ -1,0 +1,169 @@
+"""Regression tests for PEO Renewal Health Employee Roster extraction, NO/NA/yes coverage
+normalization, PT-excluded invoice-only guard (Section 9.1 / 16.5), and stacked GHQ tables."""
+from __future__ import annotations
+
+import datetime as dt
+import sys
+from pathlib import Path
+
+import openpyxl
+import pandas as pd
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+BACKEND = ROOT / "backend"
+if str(BACKEND) not in sys.path:
+    sys.path.insert(0, str(BACKEND))
+
+import census_config as C
+from census_builder import _State, _standardise
+from comparator import run_comparison
+from models import Census, Findings, InvoiceRecord, Person, Prospect, RenewalDoc
+from prospect import _is_garbage_val, _kv_pairs
+from readers import RawDoc, RawTable
+from renewal_parser import build_invoice_docs_from_renewal_rosters, parse_renewal, select_renewal
+from workbook_writer import save_marsh_workbook
+
+
+def _make_helpside_renewal_doc(name: str, rows: list[list[str]]) -> RawDoc:
+    cols = [
+        "Benefit 2027 Total 2026 Total\nFirst Name Last Name Coverage Level 2027 Plan\nGroup Monthly Premium Monthly Premium",
+        "", "", "", "", "", "", "2027 Employee 2026 Employee\nMonthly Premium", "", "2026 Plan",
+    ]
+    df = pd.DataFrame([cols] + rows)
+    return RawDoc(
+        path=Path(name),
+        ext=".pdf",
+        text="2027 Renewal\nHealth Contribution Schedule: Next Renewal: 1/1/2028 Last Renewal: 1/1/2026\nHealth Employee Roster\n",
+        tables=[RawTable(name="p9_t1", df=df)],
+    )
+
+
+def test_helpside_health_roster_parse_and_multi_entity_merge():
+    d1 = _make_helpside_renewal_doc(
+        "Canyon Vista Dental LLC.pdf",
+        [
+            ["Sylvia", "Friebe", "1", "Employee + Child", "Choice Plus Consumer 2000 †", "$1,171.12", "$761.47", "$554.74", "$469.29", "Health Select"],
+            ["Ana", "Gutierrez Borquez", "1", "Employee", "Choice Plus Consumer 2000", "$616.38", "$292.18", "$0.00", "$0.00", "Health Essential"],
+            ["Total", "", "", "", "", "$1,787.50", "$1,053.65", "", "", ""],
+        ],
+    )
+    d2 = _make_helpside_renewal_doc(
+        "Dr Support LLC.pdf",
+        [
+            ["Valerie", "Anderson", "1", "Employee", "Choice Plus Consumer 2000 †", "$616.38", "$486.98", "$0.00", "$194.80", "Health Select"],
+        ],
+    )
+
+    r1 = parse_renewal(d1)
+    r2 = parse_renewal(d2)
+    assert r1.effective == dt.date(2027, 1, 1)
+    assert r2.effective == dt.date(2027, 1, 1)
+    assert len(r1.employee_rates) == 2
+    assert len(r2.employee_rates) == 1
+
+    merged, _ = select_renewal([r1, r2], dt.date(2026, 11, 30), dt.date(2026, 11, 1))
+    assert merged is not None
+    assert len(merged.employee_rates) == 3
+    assert merged.employee_rates["sylviafriebe"]["renewal_premium"] == pytest.approx(1171.12)
+    assert merged.employee_rates["valerieanderson"]["renewal_premium"] == pytest.approx(616.38)
+
+    inv_docs = build_invoice_docs_from_renewal_rosters([r1, r2])
+    assert len(inv_docs) == 2
+    all_recs = [rec for doc in inv_docs for rec in doc.records]
+    assert len(all_recs) == 3
+    sylvia = next(r for r in all_recs if r.first == "Sylvia")
+    assert sylvia.tier == "EC"
+    assert sylvia.plan == "Health Select"
+    assert sylvia.premium == pytest.approx(761.47)
+
+
+def _make_emp(first: str, last: str, gender: str, dob: str, zip_code: str, coverage: str) -> Person:
+    p = Person("EE", first, last, source="c.xlsx")
+    _standardise(p, {"first": first, "last": last, "gender": gender, "dob": dob, "zip": zip_code, "coverage": coverage}, True, _State())
+    return p
+
+
+def test_coverage_no_na_yes_reconciliation_and_section_16_5_invoice_only(tmp_path):
+    # 1. Coverage 'NO' -> WO without invalid code note
+    p_no = _make_emp("Karisma", "Gonzalez", "F", "12/11/2005", "85345", "NO")
+    assert p_no.coverage == "WO"
+    assert not any("Invalid Coverage Code" in str(t) for t, _ in p_no.notes)
+
+    # 2. Coverage 'NA' -> blank pre-comparison without red invalid code note, resolved to WO when unbilled
+    p_na = _make_emp("Andrea", "Gerits", "F", "08/22/1974", "85298", "NA")
+    assert p_na.coverage == ""
+    assert not any("Invalid Coverage Code" in str(t) for t, _ in p_na.notes)
+
+    # 3. Boolean 'YES' & 'yes not sure' adopt authoritative tier (EC) from matched roster
+    p_yes = _make_emp("Sylvia", "Friebe", "F", "01/25/1977", "85610", "YES")
+    p_yns = _make_emp("Mikaleen", "Mellor", "F", "06/09/1987", "84501", "yes not sure")
+
+    # 4. PT excluded employee who still appears on roster must NOT become a false invoice-only discrepancy
+    p_pt = Person("EE", "Jolie", "Takashima", gender="F", dob=dt.date(1970, 1, 13), zip="85296", coverage="EE", disposition="EXCLUDE_PART_TIME")
+
+    census = Census(people=[p_no, p_na, p_yes, p_yns], excluded_employees=[p_pt])
+    invs = [
+        InvoiceRecord(first="Sylvia", last="Friebe", raw_name="Sylvia Friebe", tier="EC", plan="Health Select", premium=761.47, status="Active"),
+        InvoiceRecord(first="Mikaleen", last="Mellor", raw_name="Mikaleen Mellor", tier="EC", plan="Health MedSave 7000", premium=827.93, status="Active"),
+        InvoiceRecord(first="Jolie", last="Takashima", raw_name="Jolie Takashima", tier="EE", plan="Health Select", premium=486.98, status="Active"),
+        InvoiceRecord(first="Ana", last="Gutierrez Borquez", raw_name="Ana Gutierrez Borquez", tier="EE", plan="Health Essential", premium=292.18, status="Active"),
+        InvoiceRecord(first="Esmeralda", last="Medina", raw_name="MEDINA ESMERALDA GUADALUPE", tier="EE", plan="Health Essential", premium=292.18, status="Active"),
+    ]
+    ren = RenewalDoc(
+        path="combined",
+        effective=dt.date(2027, 1, 1),
+        rates={("Health Select", "EC"): 1171.12, ("Health MedSave 7000", "EC"): 915.05, ("Health Essential", "EE"): 616.38},
+        employee_rates={
+            "sylviafriebe": {"renewal_premium": 1171.12},
+            "mikaleenmellor": {"renewal_premium": 915.05},
+            "anagutierrezborquez": {"renewal_premium": 616.38},
+        },
+    )
+
+    F = Findings()
+    results = run_comparison(census, invs, ren, meta={}, F=F, have_invoice=True, renewal_required=True)
+
+    assert p_yes.coverage == "EC"
+    assert p_yns.coverage == "EC"
+    assert p_na.coverage == "WO"
+    assert F.counters.get("tier_mismatch", 0) == 0
+    assert F.counters["missing_census"] == 2  # Ana + Esmeralda ONLY (NOT Jolie PT)
+    inv_only_names = sorted(p.display for p in census.people if p.invoice_only)
+    assert inv_only_names == ["Ana Gutierrez Borquez", "Esmeralda Medina"]
+
+    # Section 16.5: Marsh workbook Census tab has strictly 4 FT rows (NOT the 2 invoice-only rows),
+    # while Summary Sheet Section 6 Discrepancy Summary lists BOTH invoice-only people.
+    out_xlsx = tmp_path / "marsh.xlsx"
+    audit = {"src_employees": 5, "out_employees": 4, "src_dependents": 0, "out_dependents": 0, "pt_excluded": 1, "missing_employees": 0}
+    save_marsh_workbook(C.MARSH_TEMPLATE_PATH, out_xlsx, census, Prospect(company="Test Dental", state="AZ"), results, F, audit)
+
+    wb = openpyxl.load_workbook(out_xlsx, data_only=True)
+    ws_c = wb[C.MARSH_CENSUS_SHEET]
+    census_names = [f"{ws_c.cell(r, 2).value} {ws_c.cell(r, 3).value}".strip() for r in range(14, ws_c.max_row + 1) if ws_c.cell(r, 2).value]
+    assert len(census_names) == 4
+    assert "Ana Gutierrez Borquez" not in census_names
+    assert "Esmeralda Medina" not in census_names
+
+    ws_s = wb[C.MARSH_SUMMARY_SHEET]
+    sum_text = "\n".join(str(ws_s.cell(r, c).value or "") for r in range(1, ws_s.max_row + 1) for c in range(1, 8))
+    assert "Ana Gutierrez Borquez" in sum_text
+    assert "MEDINA ESMERALDA GUADALUPE" in sum_text or "Esmeralda Medina" in sum_text
+
+
+def test_stacked_ghq_table_extracts_address_and_phone_without_label_leak():
+    df = pd.DataFrame([
+        ["Legal Name:", "", "Business Owner Name:", "", "Company Phone:", "Years In Business:"],
+        ["APS AZ", "", "Blane and Stephanie", "", "602-485-1588", "since 2000"],
+        ["Headquartered Address:", "", "", "Company Website:", "", ""],
+        ["6200 S McClintock Dr #111 Tempe, AZ 85283", "", "", "www.tndentistryaz.com", "", ""],
+        ["Medical Carrier:", "Dental / Vision Carrier:", "", "Workers Comp Carrier:", "", ""],
+        ["?", "?", "", "?", "", ""],
+    ])
+    doc = RawDoc(path=Path("APS_GHQ.pdf"), ext=".pdf", text="", tables=[RawTable(name="p1_t1", df=df)])
+    pairs = _kv_pairs(doc)
+    assert pairs.get("companyphone") == "602-485-1588"
+    assert pairs.get("headquarteredaddress") == "6200 S McClintock Dr #111 Tempe, AZ 85283"
+    assert "medicalcarrier" not in pairs
+    assert _is_garbage_val("Dental / Vision")
+    assert _is_garbage_val("Years In")

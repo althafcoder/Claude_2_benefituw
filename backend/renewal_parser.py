@@ -7,9 +7,9 @@ from datetime import date
 from typing import Optional
 
 from classifier import FIELD_ALIASES, body, detect_header
-from models import RenewalDoc
+from models import InvoiceDoc, InvoiceRecord, RenewalDoc
 from readers import RawDoc
-from utils import clean, is_blank, norm_key, parse_date, std_coverage, to_money
+from utils import clean, is_blank, norm_key, parse_date, split_full_name, std_coverage, to_money
 
 log = logging.getLogger("census.renewal")
 
@@ -249,9 +249,199 @@ def _parse_composite_renewal_blocks(text: str) -> tuple[dict, dict, dict[str, st
     return ren_rates, cur_rates, plan_map, plan_names
 
 
+def _parse_peo_health_employee_roster(doc: RawDoc) -> tuple[dict, dict[str, str], dict, dict, Optional[date]]:
+    """Deterministically extract PEO Renewal 'Health Employee Roster' tables (e.g. Helpside)
+    that list each currently enrolled employee's current plan/premium alongside renewal plan/premium.
+
+    Returns ``(employee_rates, plan_mapping, renewal_rates, current_rates, effective_date)``.
+    """
+    emp_rates: dict = {}
+    plan_map: dict[str, str] = {}
+    ren_rates: dict[tuple[str, str], float] = {}
+    cur_rates: dict[tuple[str, str], float] = {}
+    eff_date: Optional[date] = None
+
+    text = doc.text or ""
+    # Detect exact renewal effective date from 'Last Renewal: M/D/YYYY' + '<YYYY> Renewal'
+    m_last = re.search(r"Last\s+Renewal\s*:\s*(\d{1,2}/\d{1,2}/\d{4})", text, re.I)
+    m_ryr = re.search(r"\b(20\d{2})\s+Renewal\b", text, re.I)
+    if m_last:
+        last_dt = parse_date(m_last.group(1))
+        if last_dt:
+            yr = int(m_ryr.group(1)) if m_ryr and int(m_ryr.group(1)) > last_dt.year else (last_dt.year + 1)
+            try:
+                eff_date = date(yr, last_dt.month, last_dt.day)
+            except ValueError:
+                eff_date = date(yr, 1, 1)
+    elif m_ryr:
+        eff_date = date(int(m_ryr.group(1)), 1, 1)
+
+    _NON_MED_ROW_RE = re.compile(
+        r"\b(vision|vsp|dental|life\s+insurance|group\s+accident|hospital\s+indemnity|"
+        r"critical\s+illness|short\s+term\s+disability|long\s+term\s+disability|lifelock|teladoc)\b",
+        re.I,
+    )
+    _STOP_ROW_RE = re.compile(r"^(?:total|sub\s*total|difference|effective\s+increase)\b", re.I)
+
+    def _clean_plan(p: str) -> str:
+        s = re.sub(r"[†‡\*]+", "", clean(p)).strip()
+        return s
+
+    for t in (doc.tables or []):
+        df = t.df
+        if df is None or len(df) < 2 or df.shape[1] < 7:
+            continue
+        hdr_cells = [clean(v) for v in df.iloc[0].tolist()]
+        hdr_blob = " ".join(hdr_cells)
+        hdr_low = hdr_blob.lower()
+        if not ("first name" in hdr_low and "last name" in hdr_low and "coverage level" in hdr_low and "monthly premium" in hdr_low):
+            continue
+        plan_years = sorted({int(y) for y in re.findall(r"\b(20\d{2})\s+plan\b", hdr_blob, re.I)})
+        if len(plan_years) < 2:
+            continue
+        # Ensure this is the Health/Medical roster, not Vision/Dental/Supplemental
+        body_sample = " ".join(clean(v) for v in df.iloc[1:min(6, len(df))].values.flatten())
+        if _NON_MED_ROW_RE.search(body_sample):
+            continue
+
+        cur_yr, ren_yr = plan_years[0], plan_years[-1]
+        if eff_date is None:
+            eff_date = date(ren_yr, 1, 1)
+
+        # Find column of current-year plan (typically the last column labeled '<cur_yr> Plan')
+        cur_plan_col = next(
+            (idx for idx, h in enumerate(hdr_cells) if re.search(rf"\b{cur_yr}\s+plan\b", h, re.I)),
+            df.shape[1] - 1,
+        )
+        # Detect order of total monthly premium columns (Helpside: ren_yr Total at col 5, cur_yr Total at col 6)
+        m_tot_yrs = re.findall(r"\b(20\d{2})\s+total\b", hdr_blob, re.I)
+        ren_first = not (len(m_tot_yrs) >= 2 and int(m_tot_yrs[0]) < int(m_tot_yrs[1]))
+
+        for r_idx in range(1, len(df)):
+            row = [clean(v) for v in df.iloc[r_idx].tolist()]
+            fn = row[0] if len(row) > 0 else ""
+            ln = row[1] if len(row) > 1 else ""
+            joined_head = f"{fn} {ln}".strip()
+            if not fn or not ln or _STOP_ROW_RE.match(fn) or _STOP_ROW_RE.match(joined_head):
+                continue
+            if any(_STOP_ROW_RE.match(c) for c in row[:5] if c):
+                continue
+
+            # Locate coverage level, renewal plan, and first two dollar totals dynamically
+            cov_raw = row[3] if len(row) > 3 else ""
+            tier = std_coverage(cov_raw)
+            if tier not in _TIERS:
+                continue
+            ren_plan = _clean_plan(row[4] if len(row) > 4 else "")
+            cur_plan = _clean_plan(row[cur_plan_col] if cur_plan_col < len(row) else "")
+            if not cur_plan or _NON_MED_ROW_RE.search(f"{cur_plan} {ren_plan}"):
+                continue
+
+            moneys = [to_money(c) for c in row[5:cur_plan_col] if to_money(c) is not None]
+            if len(moneys) < 2:
+                continue
+            ren_prem = moneys[0] if ren_first else moneys[1]
+            cur_prem = moneys[1] if ren_first else moneys[0]
+            if ren_prem is None or cur_prem is None or cur_prem <= 0:
+                continue
+
+            raw_name = f"{fn} {ln}".strip()
+            norm_name = re.sub(r"[^a-z]", "", raw_name.lower())
+            if not norm_name:
+                continue
+            emp_rates[norm_name] = {
+                "raw_name": raw_name,
+                "first": fn,
+                "last": ln,
+                "tier": tier,
+                "raw_tier": cov_raw,
+                "current_plan": cur_plan,
+                "current_premium": round(float(cur_prem), 2),
+                "renewal_plan": ren_plan,
+                "renewal_premium": round(float(ren_prem), 2),
+                "source": doc.name,
+            }
+            if ren_plan:
+                plan_map[cur_plan] = ren_plan
+                ren_rates[(ren_plan, tier)] = round(float(ren_prem), 2)
+            ren_rates[(cur_plan, tier)] = round(float(ren_prem), 2)
+            cur_rates[(cur_plan, tier)] = round(float(cur_prem), 2)
+
+    return emp_rates, plan_map, ren_rates, cur_rates, eff_date
+
+
+def build_invoice_docs_from_renewal_rosters(ren_docs: list[RenewalDoc]) -> list[InvoiceDoc]:
+    """Convert PEO renewal documents that include a member-level current-period Health Employee
+    Roster into invoice-equivalent `InvoiceDoc` objects (Section 11.1A / 11.4)."""
+    out: list[InvoiceDoc] = []
+    for rd in ren_docs or []:
+        emp_rates = getattr(rd, "employee_rates", None) or {}
+        if not emp_rates:
+            continue
+        recs: list[InvoiceRecord] = []
+        for rec in emp_rates.values():
+            cur_plan = clean(rec.get("current_plan"))
+            cur_prem = rec.get("current_premium")
+            raw_name = clean(rec.get("raw_name"))
+            if not raw_name or not cur_plan or cur_prem is None or float(cur_prem) <= 0:
+                continue
+            fn = clean(rec.get("first"))
+            ln = clean(rec.get("last"))
+            if not fn or not ln:
+                fn, ln = split_full_name(raw_name)
+            tier = std_coverage(rec.get("tier") or rec.get("raw_tier")) or "EE"
+            ir = InvoiceRecord(
+                first=fn,
+                last=ln,
+                raw_name=raw_name,
+                tier=tier,
+                plan=cur_plan,
+                raw_plan=cur_plan,
+                premium=round(float(cur_prem), 2),
+                current_premium=round(float(cur_prem), 2),
+                status="Active",
+                source=rec.get("source") or rd.path,
+                raw_data={"raw_tier": rec.get("raw_tier") or tier, "from_renewal_roster": True},
+            )
+            recs.append(ir)
+        if recs:
+            # Estimate current period as the calendar year prior to renewal effective date
+            p_start = p_end = None
+            if rd.effective:
+                try:
+                    p_start = date(rd.effective.year - 1, rd.effective.month, rd.effective.day)
+                    p_end = date(rd.effective.year - 1, 12, 31) if rd.effective.month == 1 else rd.effective
+                except ValueError:
+                    pass
+            out.append(
+                InvoiceDoc(
+                    path=rd.path,
+                    records=recs,
+                    period_start=p_start,
+                    period_end=p_end,
+                    entity=f"roster::{rd.path}",
+                )
+            )
+    return out
+
+
 def parse_renewal(doc: RawDoc) -> RenewalDoc:
     eff, term = _dates(doc)
     rd = RenewalDoc(path=doc.name, effective=eff, termination=term, version_rank=_version_rank(doc))
+
+    # 0a. Deterministic PEO Renewal Health Employee Roster parser (e.g. Helpside current + renewal roster)
+    peo_emp_rates, peo_plan_map, peo_ren_rates, peo_cur_rates, peo_eff = _parse_peo_health_employee_roster(doc)
+    if peo_emp_rates:
+        rd.employee_rates.update(peo_emp_rates)
+        rd.plan_mapping.update(peo_plan_map)
+        rd.rates.update(peo_ren_rates)
+        rd.current_rates.update(peo_cur_rates)
+        if peo_eff:
+            rd.effective = peo_eff
+        log.info(
+            "Extracted %d member-level current+renewal medical roster row(s) (eff=%s) from %s",
+            len(peo_emp_rates), rd.effective, doc.name,
+        )
 
     has_structured_composite = False
     if (doc.text or "").strip():
@@ -460,4 +650,24 @@ def select_renewal(docs: list[RenewalDoc], invoice_end: Optional[date], invoice_
                         "Renewal Premiums were not populated.")
         return None, findings
     future.sort(key=lambda d: (d.effective or date.min, d.version_rank, len(d.rates)), reverse=True)
-    return future[0], findings
+    top = future[0]
+    # Multi-entity controlled groups (e.g. 6 Helpside entities renewing on the same effective date):
+    # merge all same-effective-date renewal documents so every entity's employee_rates & rates are retained.
+    same_eff = [d for d in future if d.effective == top.effective]
+    if len(same_eff) > 1:
+        merged = RenewalDoc(
+            path="; ".join(d.path for d in same_eff),
+            effective=top.effective,
+            termination=top.termination,
+            version_rank=top.version_rank,
+            age_banded=any(d.age_banded for d in same_eff),
+        )
+        for d in same_eff:
+            merged.rates.update(d.rates)
+            merged.current_rates.update(d.current_rates)
+            merged.plan_names.update(d.plan_names)
+            merged.employee_rates.update(d.employee_rates)
+            merged.plan_mapping.update(d.plan_mapping)
+        merged.plans = sorted({p for p, _ in merged.rates})
+        return merged, findings
+    return top, findings

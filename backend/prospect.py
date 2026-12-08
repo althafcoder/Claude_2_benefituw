@@ -21,8 +21,8 @@ LABELS = {
                 "clientlegalname", "legalname", "prospectname", "employername", "nameofcompany", "businessname",
                 "groupname", "organizationname", "legalbusinessname", "nameofemployer", "company", "employer"],
     "address": ["address", "streetaddress", "businessaddress", "mailingaddress", "addressline1", "address1",
-                "physicaladdress", "hqaddress", "hqlegaladdress", "locationaddress", "locationaddresses",
-                "pleaseattachalistwithalllocationaddresses"],
+                "physicaladdress", "hqaddress", "hqlegaladdress", "headquarteredaddress", "headquartersaddress",
+                "locationaddress", "locationaddresses", "pleaseattachalistwithalllocationaddresses"],
     "city": ["city"],
     "state": ["state", "states", "primarystate"],
     "zip": ["zip", "zipcode", "postalcode"],
@@ -40,7 +40,7 @@ LABELS = {
                      "clientcompanycontact", "clientcontact", "companycontact", "clientcontactname",
                      "primarycompanycontact", "hrcontact", "contactperson"],
     "contact_email": ["contactemail", "email", "emailaddress", "primarycontactemail", "clientemail"],
-    "contact_phone": ["contactphone", "phone", "phonenumber", "primarycontactphone", "telephone"],
+    "contact_phone": ["contactphone", "companyphone", "phone", "phonenumber", "primarycontactphone", "telephone"],
 }
 
 
@@ -98,6 +98,9 @@ def _kv_pairs(doc: RawDoc) -> dict[str, str]:
     pairs: dict[str, str] = {}
     for line in (doc.text or "").splitlines():
         if ":" in line:
+            # Skip pure stacked-header rows that end with ':' (no values on that line)
+            if line.rstrip().endswith(":"):
+                continue
             if line.count(":") > 1 and "|" not in line:
                 m_pairs = _parse_multi_colon_line(line)
                 for mk, mv in m_pairs.items():
@@ -112,14 +115,31 @@ def _kv_pairs(doc: RawDoc) -> dict[str, str]:
                 pairs.setdefault(nk, cleaned_v)
     for t in doc.tables:
         grid = t.df.values.tolist()
-        for row in grid:
+        for r_idx, row in enumerate(grid):
             cells = [clean(c) for c in row]
             row_keys = {norm_key(c) for c in cells if c}
             if len(row_keys & {"firstname", "lastname", "dateofbirth", "dob", "membernumber", "relationship", "relationshipdesc"}) >= 2:
                 continue
+            # Detect stacked label-above-value rows (multiple cells ending with ':')
+            colon_labels = sum(1 for c in cells if c.endswith(":"))
+            if colon_labels >= 2 and r_idx + 1 < len(grid):
+                next_cells = [clean(c) for c in grid[r_idx + 1]]
+                for i, c in enumerate(cells):
+                    if not (c and c.endswith(":") and len(c) <= 45):
+                        continue
+                    below = next_cells[i] if i < len(next_cells) else ""
+                    if not below or below.endswith(":") or below in ("?", "N/A", "NA", "-"):
+                        continue
+                    k = norm_key(c.rstrip(":"))
+                    if k and k not in pairs:
+                        cleaned_below = clean_company_name(below) if k in LABELS["company"] else below
+                        pairs[k] = cleaned_below
+                continue
             for i, c in enumerate(cells[:-1]):
                 if c and len(c) <= 45:
                     nxt = next((x for x in cells[i + 1:] if x), "")
+                    if nxt.endswith(":") or nxt in ("?",):
+                        continue
                     k = norm_key(c.rstrip(":"))
                     if nxt and k and k not in pairs:
                         cleaned_nxt = clean(nxt)
@@ -168,9 +188,14 @@ def _is_invalid_sic(val: str) -> bool:
 def _is_garbage_val(val: str) -> bool:
     if not val:
         return True
-    if ":" in val:
+    s = val.strip()
+    if s in ("?", "-", "--") or ":" in s:
         return True
-    if any(k in val.lower() for k in ["carrier:", "phone:", "years in business", "owner name", "plan:"]):
+    low = s.lower()
+    if any(k in low for k in (
+        "carrier:", "phone:", "years in", "owner name", "plan:",
+        "dental / vision", "dental/vision", "company website", "workers comp",
+    )):
         return True
     return False
 
@@ -341,6 +366,10 @@ def _text_fill(merged: dict, primary_docs: list[RawDoc], fallback_docs: list[Raw
     cur_is_agency = any(a in cur_em for a in _AGENCY_DOMAINS) or "adp.com" in cur_em
     if client_em and (not cur_em or cur_is_agency) and client_em.lower() != cur_em:
         merged["contact_email"] = client_em
+    if merged.get("contact_phone") and len(re.sub(r"\D", "", str(merged.get("contact_phone")))) < 7:
+        merged["contact_phone"] = ""
+    if merged.get("current_carrier") and _is_garbage_val(str(merged.get("current_carrier"))):
+        merged["current_carrier"] = ""
     if not merged.get("contact_phone"):
         merged["contact_phone"] = _harvest(_PHONE_RE, primary_docs) or _harvest(_PHONE_RE, fallback_docs)
     if not merged.get("sales_person"):
@@ -690,6 +719,22 @@ def build_prospect(
     pr.city = _strip_pipe_val(merged.get("city", ""))
     pr.state = _strip_pipe_val(merged.get("state", ""))
     pr.current_carrier = _strip_pipe_val(merged.get("current_carrier", ""))
+    if _is_garbage_val(pr.current_carrier):
+        pr.current_carrier = ""
+    if not pr.current_carrier:
+        _carrier_blob = "\n".join((getattr(d, "text", "") or "")[:6000] for d in (all_docs_filtered + sources))
+        for _pat, _cname in (
+            (r"\bUnited\s*Healthcare\b|\bUHC\b", "UnitedHealthcare"),
+            (r"\bFlorida\s+Blue\b|\bBCBSFL\b", "Florida Blue"),
+            (r"\bBlue\s*Cross\s*Blue\s*Shield\b", "BlueCross BlueShield"),
+            (r"\bAetna\b", "Aetna"),
+            (r"\bCigna\b", "Cigna"),
+            (r"\bHumana\b", "Humana"),
+            (r"\bKaiser\s+Permanente\b", "Kaiser Permanente"),
+        ):
+            if re.search(_pat, _carrier_blob, re.I):
+                pr.current_carrier = _cname
+                break
     _raw_peo = _strip_pipe_val(merged.get("peo", ""))
     if _raw_peo.lower() in ("none", "n/a", "na", "no", "false", "direct", "not applicable", "0", "-"):
         pr.peo_name = ""
@@ -705,6 +750,17 @@ def build_prospect(
     pr.contact_name = merged.get("contact_name", "")
     pr.contact_email = merged.get("contact_email", "")
     pr.contact_phone = merged.get("contact_phone", "")
+    if pr.contact_phone and len(re.sub(r"\D", "", pr.contact_phone)) < 7:
+        pr.contact_phone = ""
+    # Split combined single-line address ('6200 S McClintock Dr #111 Tempe, AZ 85283') when city_state_zip is blank
+    if pr.address and not merged.get("csz"):
+        _m_addr_csz = re.match(
+            r"^(.*?)\s+([A-Z][A-Za-z.\-]+(?:\s+[A-Z][A-Za-z.\-]+){0,2},\s*[A-Z]{2}\s+\d{5}(?:-\d{4})?)\s*$",
+            pr.address.strip(),
+        )
+        if _m_addr_csz and _m_addr_csz.group(1).strip():
+            pr.address = _m_addr_csz.group(1).strip().rstrip(",")
+            merged["csz"] = _m_addr_csz.group(2).strip()
     if merged.get("ft_employees"):
         pr.ft_employees_source = str(merged.get("ft_employees_source") or "")
         try:

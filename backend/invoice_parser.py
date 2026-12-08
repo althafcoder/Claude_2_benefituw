@@ -1158,6 +1158,57 @@ def parse_invoice(doc: RawDoc, all_docs: list[RawDoc] | None = None) -> InvoiceD
     # 2. Rule / statement parser fallback if LLM not used or yielded 0 records
     if not recs:
         recs = det_recs or (_records_from_llm(doc) if USE_LLM_FALLBACK else [])
+    if not recs and re.search(r"\bbenefits?\s+billing\s+(?:report|detail|summary)\b", (doc.text or "")[:3000], re.I):
+        # Deterministic PEO Benefits Billing Report parser (e.g. Helpside consolidated report):
+        # "<EMP_NAME> <EMP_ID> <PLAN_ID> <Benefit Plan Description> <Amount Billed> <EE Contrib> <Net Billed>"
+        _bbr_block = (doc.text or "")[:12000]
+        _bbr_stop = re.search(r"\bReport\s+Totals\b", _bbr_block, re.I)
+        if _bbr_stop:
+            _bbr_block = _bbr_block[:_bbr_stop.start()]
+        _bbr_line_re = re.compile(
+            r"^\s*([A-Z][A-Z'\-\. ]{3,55}?)\s+([A-Z]\d{4,8})\s+([A-Z0-9]{4,12})\s+"
+            r"([A-Za-z][A-Za-z0-9 /\-\+]{2,45}?)\s+(-?[0-9,]+\.[0-9]{2})\s+(-?[0-9,]+\.[0-9]{2})\s+(-?[0-9,]+\.[0-9]{2})\s*$"
+        )
+        _bbr_non_med = re.compile(r"\b(vision|dental|life|accident|disability|hospital|critical|lifelock|teladoc|vsp)\b", re.I)
+        for _ln in _bbr_block.splitlines():
+            _m = _bbr_line_re.match(_ln)
+            if not _m:
+                continue
+            _raw_nm = clean(_m.group(1))
+            _emp_id = clean(_m.group(2))
+            _plan_id = clean(_m.group(3))
+            _plan_desc = clean(_m.group(4))
+            _amt_billed = to_money(_m.group(5))
+            if _amt_billed is None or abs(_amt_billed) <= 0 or _bbr_non_med.search(_plan_desc):
+                continue
+            # Helpside Benefits Billing Report lists LAST FIRST MIDDLE (all caps)
+            _parts = _raw_nm.split()
+            if len(_parts) >= 2:
+                _last = _parts[0].title()
+                _first = " ".join(_parts[1:]).title()
+            else:
+                _first, _last = split_full_name(_raw_nm)
+            # Infer tier from plan_id suffix or default EE (e.g. 2000ESAZ -> Single / EE)
+            _tier = "EE"
+            if re.search(r"(FAM|EF)", _plan_id, re.I):
+                _tier = "FAM"
+            elif re.search(r"(EC|CH)", _plan_id, re.I):
+                _tier = "EC"
+            recs.append(InvoiceRecord(
+                first=_first,
+                last=_last,
+                raw_name=_raw_nm,
+                tier=_tier,
+                plan=_plan_desc,
+                raw_plan=f"{_plan_desc} ({_plan_id})",
+                premium=round(abs(_amt_billed), 2),
+                current_premium=round(abs(_amt_billed), 2),
+                status="Active",
+                sub_id=_emp_id,
+                source=doc.name,
+            ))
+        if recs:
+            log.info("Deterministic Benefits Billing Report parser extracted %d medical row(s) from %s", len(recs), doc.name)
 
 
     text = (doc.text or "")[:4000]

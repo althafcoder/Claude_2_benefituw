@@ -371,7 +371,8 @@ def _standardise(p: Person, row_vals: dict, is_employee: bool, st: _State) -> No
                 row_vals = dict(row_vals)
                 row_vals["coverage"] = s
                 break
-    p.cov_raw = clean(cov)
+    _cov_stripped = str(cov or "").strip()
+    p.cov_raw = clean(cov) or (_cov_stripped if _cov_stripped.lower() in ("na", "n/a") else "")
     p.coverage = std_coverage(cov)
     if row_vals.get("coverage_header"):
         p.raw_data["coverage_header"] = clean(row_vals.get("coverage_header"))
@@ -392,9 +393,10 @@ def _standardise(p: Person, row_vals: dict, is_employee: bool, st: _State) -> No
         p.waive_reason = w_reason
     else:
         w_reason = ""
-    if clean(cov).lower() in ("waived", "wo", "waiver", "opt out", "opted out", "w") or (not p.coverage and w_reason):
+    _cov_low = clean(cov).lower()
+    if _cov_low in ("waived", "wo", "waiver", "opt out", "opted out", "w", "no", "n", "no coverage", "not enrolled") or (not p.coverage and w_reason):
         p.coverage = "WO"
-    if is_employee and clean(cov) and not p.coverage and clean(cov).lower() not in ("enrolled", "active", "yes"):
+    if is_employee and clean(cov) and not p.coverage and _cov_low not in ("enrolled", "active", "yes", "na", "n/a") and not _cov_low.startswith("yes "):
         p.note(f"Invalid Coverage Code: '{clean(cov)}'", red=True)
     if is_employee:
         p.preferred_first = clean(row_vals.get("preferred_first", getattr(p, "preferred_first", "")))

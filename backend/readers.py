@@ -255,7 +255,7 @@ def _read_excel(path: Path) -> RawDoc:
     sheets = None
     # 1. Try calamine engine first if available (faster, resilient to openpyxl XML edge-cases)
     try:
-        sheets = pd.read_excel(target, sheet_name=None, header=None, dtype=object, engine="calamine")
+        sheets = pd.read_excel(target, sheet_name=None, header=None, dtype=object, engine="calamine", keep_default_na=False)
     except Exception:
         pass
 
@@ -270,7 +270,7 @@ def _read_excel(path: Path) -> RawDoc:
             try:
                 converted = _xls_to_xlsx(target)
                 try:
-                    sheets = pd.read_excel(converted, sheet_name=None, header=None, dtype=object)
+                    sheets = pd.read_excel(converted, sheet_name=None, header=None, dtype=object, keep_default_na=False)
                 finally:
                     converted.unlink(missing_ok=True)
             except Exception as exc:
@@ -278,13 +278,13 @@ def _read_excel(path: Path) -> RawDoc:
 
     if sheets is None:
         try:
-            sheets = pd.read_excel(target, sheet_name=None, header=None, dtype=object)
+            sheets = pd.read_excel(target, sheet_name=None, header=None, dtype=object, keep_default_na=False)
         except Exception as exc:
             # 3. Fallback: sanitize worksheet XML (strip malformed dataValidations / conditionalFormatting)
             sanitized = _sanitize_excel_xml(target)
             if sanitized:
                 try:
-                    sheets = pd.read_excel(sanitized, sheet_name=None, header=None, dtype=object)
+                    sheets = pd.read_excel(sanitized, sheet_name=None, header=None, dtype=object, keep_default_na=False)
                 except Exception:
                     pass
                 finally:

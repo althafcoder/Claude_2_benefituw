@@ -496,9 +496,12 @@ ROLE_CONTENT = {
                 r"social security", r"medicare", r"wc code", r"workers'? comp", r"associate id", r"paid-in department",
                 r"earnings", r"\bcheck ?#", r"file ?#"],
     "invoice": [r"amount due", r"billing period", r"total (premium|due)", r"statement date",
-                r"medical insurance", r"premium"],
+                r"medical insurance", r"premium", r"benefits?\s+billing\s+report",
+                r"benefit\s+plan\s+description", r"amount\s+billed"],
     "renewal": [r"renewal", r"renewing", r"new rates?", r"rate (sheet|schedule)", r"proposed rates?",
-                r"medical allocation report", r"financial stewardship report", r"new monthly.*alloc"],
+                r"medical allocation report", r"financial stewardship report", r"new monthly.*alloc",
+                r"renewal\s+at\s+a\s+glance", r"health\s+renewal", r"health\s+employee\s+roster",
+                r"benefit\s+renewal", r"renewal\s+health\s+rate"],
     "ghq": [r"group health questionnaire", r"ghq", r"prior carrier", r"sic code"],
     "rfp": [r"request for proposal", r"\brfp\b", r"new submission", r"submission", r"key details", r"peo consultant"],
     "census": [r"date of birth|\bdob\b", r"gender|\bsex\b", r"relationship", r"coverage tier|\btier\b"],
@@ -532,6 +535,10 @@ def is_wage_document(doc: RawDoc) -> bool:
         return False
     # Workers' Compensation policies, Loss Runs, and Loss Affidavits are casualty insurance documents, never payroll registers
     if re.search(r"\b(workers'?\s*comp(?:ensation)?\s*policy|loss\s*runs?|loss\s*affidavit|employers'?\s*liability\s*policy)\b", f"{name_low} {text[:3000]}", re.I):
+        return False
+    # PEO Consolidated Benefits Billing Reports (Section 11.4): page 1 carries member-level
+    # medical plan + Amount Billed detail even when payroll register pages follow.
+    if re.search(r"\bbenefits?\s+billing\s+(?:report|detail|summary)\b", text[:3000], re.I):
         return False
     wage_hits = len(_WAGE_CONTENT.findall(text))
     benefit_hits = len(_BENEFIT_CONTENT.findall(text))
@@ -672,6 +679,11 @@ def classify(doc: RawDoc) -> str:
             log.warning("LLM classification failed for %s: %s (falling back to rules)", doc.name, exc)
 
     # 2. Rule-based / pattern fallback
+    # PEO Consolidated Benefits Billing Reports (Section 11.4): page 1 carries member-level
+    # medical plan + Amount Billed detail even when payroll register pages follow.
+    if re.search(r"\bbenefits?\s+billing\s+(?:report|detail|summary)\b", (doc.text or "")[:3000], re.I):
+        return "invoice"
+
     # Content-driven wage/payroll detection wins over filename: a document dominated by wage, tax,
     # service-fee, or WC lines is a payroll document and must never be treated as a benefit invoice.
     if is_wage_document(doc):

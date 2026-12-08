@@ -953,6 +953,33 @@ def build_missing_information_email_parts(
         sections.append(("Renewal", [
             "Current PEO renewal document with proposed renewal rates is required as the prospect is with a PEO and renewal is within 90 days."
         ]))
+    elif renewal_required and have_renewal and roles:
+        # Multi-entity check: when multiple entity censuses exist but fewer renewal docs were provided,
+        # identify any entity whose renewal document was not included (e.g., Magnolia in a 7-entity group).
+        census_docs = roles.get("census") or []
+        ren_role_docs = roles.get("renewal") or []
+        if len(census_docs) > len(ren_role_docs) and len(ren_role_docs) >= 1:
+            ren_names_texts = [f"{getattr(d, 'name', '')} {(getattr(d, 'text', '') or '')[:1500]}" for d in ren_role_docs]
+            ren_blob = " ".join(ren_names_texts).lower()
+            # Build initials/acronyms of renewal filenames (e.g. "A Perfect Smile" -> "aps")
+            ren_acronyms = set()
+            for d in ren_role_docs:
+                wds = re.findall(r"[A-Za-z]+", Path(getattr(d, "name", "")).stem)
+                for n in range(2, min(5, len(wds) + 1)):
+                    ren_acronyms.add("".join(w[0].lower() for w in wds[:n]))
+            missing_ren_entities: list[str] = []
+            for cd in census_docs:
+                stem = re.sub(r"(?i)\b(ee\s*census|eecensus|employee\s*census|census|updated|final|copy)\b", " ", Path(getattr(cd, "name", "")).stem)
+                stem = re.sub(r"[_\-\(\)\[\]]+", " ", stem)
+                tokens = [t for t in stem.split() if len(t) >= 3]
+                if tokens and not any((t.lower() in ren_blob or t.lower() in ren_acronyms) for t in tokens):
+                    ent_label = " ".join(tokens).strip()
+                    if ent_label and ent_label not in missing_ren_entities:
+                        missing_ren_entities.append(ent_label)
+            if missing_ren_entities:
+                sections.append(("Renewal", [
+                    f"Renewal document(s) were not provided for the following entity/entities (required under PEO 90-day rule): {', '.join(missing_ren_entities)}."
+                ]))
 
     # 6. Claims Documents Section (Include ONLY when required under Self/Level & >50 EEs rule)
     if claims_required:

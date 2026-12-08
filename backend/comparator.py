@@ -316,7 +316,10 @@ def run_comparison(census: Census, invs: list[InvoiceRecord], renewal: Optional[
             lc = re.sub(r"[^a-z]", "", (emp_obj.last or "").lower())
             if fp and lc:
                 candidates.append((fp, mc[:1] if mc else (fc[len(fp):len(fp)+1] if len(fc) > len(fp) else ""), lc))
-        if inv_obj and (inv_obj.first or inv_obj.last):
+        if inv_obj and (inv_obj.raw_name or inv_obj.first or inv_obj.last):
+            raw_norm = re.sub(r"[^a-z]", "", (inv_obj.raw_name or "").lower())
+            if raw_norm and raw_norm in emp_rates:
+                return emp_rates[raw_norm].get("renewal_premium")
             fp = re.sub(r"[^a-z]", "", (inv_obj.first.split()[0] if inv_obj.first and inv_obj.first.split() else "").lower())
             parts = [re.sub(r"[^a-z]", "", p.lower()) for p in (inv_obj.first or "").split() if re.sub(r"[^a-z]", "", p.lower())]
             mi = parts[1][:1] if len(parts) > 1 else ""
@@ -521,11 +524,23 @@ def run_comparison(census: Census, invs: list[InvoiceRecord], renewal: Optional[
                         inv.tier = _der_t
                         if _der_note:
                             rr.notes.append((_der_note, False))
-                # Section 11.1A: when the census omitted coverage for an employee who matched an active
-                # medical BER/invoice row, populate the employee's canonical coverage tier from the BER.
-                if not cov and eff_inv_tier in ACTIVE_TIERS:
+                # Section 11.1A: when the census omitted coverage OR only supplied a boolean
+                # enrollment indicator ('YES', 'yes not sure', 'enrolled', 'active') without a
+                # specific tier code, adopt the authoritative coverage tier from the matched
+                # medical BER/invoice row instead of flagging a false EE-vs-EC/FAM tier mismatch.
+                _cov_raw_low = clean(getattr(e, "cov_raw", "")).lower()
+                _is_boolean_yes_cov = (
+                    _cov_raw_low in ("yes", "y", "enrolled", "active", "participating")
+                    or _cov_raw_low.startswith("yes ")
+                )
+                if eff_inv_tier in ACTIVE_TIERS and (not cov or _is_boolean_yes_cov):
                     e.coverage = eff_inv_tier
                     cov = eff_inv_tier
+                    if getattr(e, "disposition", "") == "UNRESOLVED":
+                        e.disposition = "INCLUDE_ACTIVE_MEDICAL"
+                    # Remove any provisional invalid-code note now that active coverage is confirmed
+                    if e.notes:
+                        e.notes = [(t, c) for (t, c) in e.notes if not str(t).startswith("Invalid Coverage Code:")]
                 # Section 19: when the BER/invoice reports $0 / missing total premium (e.g. EE-only
                 # contribution column on Insperity BER) and a MAR / current-rate schedule provides
                 # the authoritative Current Monthly Allocation rate, populate Invoice Premium from it.
@@ -676,13 +691,27 @@ def run_comparison(census: Census, invs: list[InvoiceRecord], renewal: Optional[
                     rr.inv_premium = None
                     rr.notes.append(("WP Employee - Plan Election Not Available", True))
             elif not cov:
-                # Section 9 & 21: blank medical coverage status in source census + absent from invoice
-                # -> do not fabricate WO or Not On Invoice; request medical coverage status.
-                rr.status = "Not on invoice"
-                rr.result = "Not Billed - Medical Coverage Status Not Provided"
-                rr.result_red = False
-                rr.plan, rr.tier, rr.inv_premium, rr.renewal_premium = None, None, None, None
-                rr.notes.append(("No medical election in census; status requested.", False))
+                _cov_raw_unbilled = str(getattr(e, "cov_raw", "") or "").strip().lower()
+                if have_invoice and _cov_raw_unbilled in ("na", "n/a"):
+                    # Unbilled employee whose census Health Coverage Level explicitly states 'NA' / 'N/A':
+                    # code as WO (expected non-enrolled) with a clarification note for agent confirmation.
+                    e.coverage = "WO"
+                    cov = "WO"
+                    if getattr(e, "disposition", "") == "UNRESOLVED":
+                        e.disposition = "RETAIN_MEDICAL_STATUS"
+                    rr.status = "Not on invoice"
+                    rr.result = "Expected - Not Enrolled"
+                    rr.result_red = False
+                    rr.plan, rr.tier, rr.inv_premium, rr.renewal_premium = None, None, None, None
+                    rr.notes.append(('Census coverage "NA" - status to be confirmed (WO/WP/NE)', False))
+                else:
+                    # Section 9 & 21: blank medical coverage status in source census + absent from invoice
+                    # -> do not fabricate WO or Not On Invoice; request medical coverage status.
+                    rr.status = "Not on invoice"
+                    rr.result = "Not Billed - Medical Coverage Status Not Provided"
+                    rr.result_red = False
+                    rr.plan, rr.tier, rr.inv_premium, rr.renewal_premium = None, None, None, None
+                    rr.notes.append(("No medical election in census; status requested.", False))
             elif cov in ACTIVE_TIERS:
                 rr.notes.append(("Census Employee Not Found On Invoice", True))
                 rr.result, rr.result_red = "Not On Invoice", True
@@ -725,8 +754,25 @@ def run_comparison(census: Census, invs: list[InvoiceRecord], renewal: Optional[
 
     # ---- invoice-only employees go to the bottom of the census
     if have_invoice:
+        # Section 9.1 guard: employees explicitly listed on the source census as Part-Time / Excluded
+        # must NOT be falsely reported as "Invoice Employee Not Found In Census" when they appear
+        # on an active medical roster/invoice.
+        excluded_pt_keys = set()
+        for ex_p in list(getattr(census, "excluded_employees", []) or []) + [
+            p for p in census.people if str(getattr(p, "disposition", "") or "").startswith("EXCLUDE_")
+        ]:
+            nk = tuple(name_tokens(ex_p.first, ex_p.last))
+            if nk:
+                excluded_pt_keys.add(nk)
+
         for j, r in enumerate(invs):
             if j in matched_inv:
+                continue
+            if tuple(name_tokens(r.first, r.last)) in excluded_pt_keys:
+                F.notes.append(
+                    f"Part-time excluded employee '{r.raw_name}' appears on {r.source or 'invoice'} "
+                    f"({r.plan or 'Medical'}); excluded from FT census per Section 9.1."
+                )
                 continue
             # If multi-division statement covers parent entity vs sub-entity (e.g. Surgery Center POSC vs Clinic POC),
             # only add missing census employees for the prospect's target divisions

@@ -40,7 +40,7 @@ from population_sanity import evaluate_population_sanity
 from prospect import build_prospect
 from submission_blueprint import generate_submission_blueprint, verify_invoice_control_totals
 from readers import read_all
-from renewal_parser import parse_renewal, select_renewal
+from renewal_parser import build_invoice_docs_from_renewal_rosters, parse_renewal, select_renewal
 from router import (
     build_missing_information_email_parts,
     check_claims_required,
@@ -556,11 +556,41 @@ def _run_pipeline_impl(
 
     # 4. invoices ----------------------------------------------------------------------------------
     log.info("[4/7] Parsing and selecting invoices...")
+    # Pre-parse renewals so any PEO Renewal Health Employee Roster (Section 11.1A / 11.4)
+    # containing current-period medical plan + monthly premium can serve as invoice-equivalent
+    # enrollment evidence alongside dedicated carrier invoices/BERs.
+    ren_docs = [parse_renewal(d) for d in roles["renewal"]]
+    roster_inv_docs = build_invoice_docs_from_renewal_rosters(ren_docs)
+
     if py_first_invoices and any(getattr(i, "records", None) for i in py_first_invoices):
-        inv_docs = py_first_invoices
+        inv_docs = list(py_first_invoices)
         log.info("🚀 [AGENT PYTHON-FIRST] Using %d Python-verified medical invoice(s)", len(inv_docs))
     else:
         inv_docs = [parse_invoice(d, all_docs=docs) for d in roles["invoice"]]
+
+    if roster_inv_docs:
+        existing_keys = {
+            (str(r.first or "").strip().lower(), str(r.last or "").strip().lower())
+            for inv_d in inv_docs for r in (inv_d.records or [])
+            if r.first and r.last
+        }
+        added_rosters = 0
+        for rd_inv in roster_inv_docs:
+            r_keys = {
+                (str(r.first or "").strip().lower(), str(r.last or "").strip().lower())
+                for r in (rd_inv.records or []) if r.first and r.last
+            }
+            if r_keys and existing_keys:
+                overlap = len(r_keys & existing_keys) / max(1, len(r_keys))
+                if overlap >= 0.5:
+                    continue
+            inv_docs.append(rd_inv)
+            added_rosters += 1
+        if added_rosters:
+            log.info(
+                "      * Added %d PEO renewal Health Employee Roster(s) as invoice-equivalent enrollment evidence (Section 11.1A)",
+                added_rosters,
+            )
     if blueprint is not None:
         blueprint.apply_to_invoices(inv_docs)
     selected, inv_findings, period = select_invoices(inv_docs)
@@ -588,7 +618,7 @@ def _run_pipeline_impl(
     if _plan_code_map:
         log.info("      * Resolved %d carrier plan code(s) to readable medical plan names", len(_plan_code_map))
     have_invoice = bool(invoice_records)
-    if not roles["invoice"]:
+    if not roles["invoice"] and not have_invoice:
         F.notes.append("No invoice was provided. Invoice comparison was not performed.")
         log.info("      * No invoice files provided")
     elif not have_invoice:
@@ -853,7 +883,7 @@ def _run_pipeline_impl(
 
     # 5. renewal (PEO & 90-day rule check) ---------------------------------------------------------
     log.info("[5/7] Parsing and matching renewals...")
-    ren_docs = [parse_renewal(d) for d in roles["renewal"]]
+    # Reuse pre-parsed ren_docs from Step 4 (avoids double-parsing renewal PDFs)
     ps = min((s.period_start for s in selected if s.period_start), default=None)
     pe = max((s.period_end for s in selected if s.period_end), default=None)
     renewal, ren_findings = select_renewal(ren_docs, pe, ps)
