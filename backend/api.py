@@ -941,17 +941,19 @@ def api_usage_run_detail(run_id: str):
     description="Atomically refreshes and downloads the single living master Excel report (`Prospect_API_Usage_Report.xlsx`).",
 )
 def api_usage_report_xlsx():
-    """Refresh and download the single master Excel report."""
-    from usage_tracker import rebuild_master_usage_report
+    """Refresh and download the single master Excel report (always fresh even if open in Excel)."""
+    from usage_tracker import build_master_usage_report_bytes
 
-    report_path = rebuild_master_usage_report()
-    if not report_path.exists():
+    data = build_master_usage_report_bytes()
+    if not data:
         raise HTTPException(status_code=500, detail="Master usage report could not be generated.")
-    return FileResponse(
-        report_path,
-        filename="Prospect_API_Usage_Report.xlsx",
+    return Response(
+        content=data,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        headers={
+            "Content-Disposition": 'attachment; filename="Prospect_API_Usage_Report.xlsx"',
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+        },
     )
 
 

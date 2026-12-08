@@ -7,8 +7,7 @@ from pathlib import Path
 
 import openpyxl
 import pytest
-from fastapi import HTTPException
-from fastapi.responses import FileResponse
+from fastapi import HTTPException, Response
 
 ROOT = Path(__file__).resolve().parent.parent
 BACKEND = ROOT / "backend"
@@ -254,6 +253,5 @@ def test_api_usage_endpoints(tmp_path, monkeypatch):
     assert exc_info.value.status_code == 404
 
     resp_xlsx = api_mod.api_usage_report_xlsx()
-    assert isinstance(resp_xlsx, FileResponse)
-    assert Path(resp_xlsx.path).exists()
-    assert Path(resp_xlsx.path).stat().st_size > 1000
+    assert isinstance(resp_xlsx, Response)
+    assert len(resp_xlsx.body) > 1000

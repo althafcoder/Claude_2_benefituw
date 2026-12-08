@@ -463,6 +463,10 @@ def finish_prospect_run(
                         ],
                     )
                 conn.commit()
+                try:
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                except Exception:
+                    pass
 
         if rebuild_report:
             rebuild_master_usage_report(db_path=run.db_path, report_path=run.report_path)
@@ -763,3 +767,25 @@ def rebuild_master_usage_report(
             tmp_p.unlink(missing_ok=True)
             raise
     return out_p
+
+
+def build_master_usage_report_bytes(db_path: Optional[Path] = None) -> bytes:
+    """Build and return the latest master usage report `.xlsx` bytes directly from SQLite.
+
+    Also refreshes `Prospect_API_Usage_Report.xlsx` on disk when not locked by Excel, while
+    guaranteeing Web UI downloads ALWAYS receive the 100% latest data even if Excel has the file open.
+    """
+    import io
+    import tempfile
+
+    # Best-effort refresh of the single file on disk
+    try:
+        rebuild_master_usage_report(db_path=db_path)
+    except Exception:
+        pass
+
+    # Build a fresh temp copy to guarantee latest bytes even if on-disk file is locked by Excel
+    with tempfile.TemporaryDirectory(prefix="usage_dl_") as td:
+        fresh_p = Path(td) / "Prospect_API_Usage_Report.xlsx"
+        rebuild_master_usage_report(db_path=db_path, report_path=fresh_p)
+        return fresh_p.read_bytes()
