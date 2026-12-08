@@ -812,6 +812,7 @@ def _parse_table(
     st: _State,
     force_llm_remap: bool = False,
     blueprint_schema: Any = None,
+    superseded_draft: bool = False,
 ) -> bool:
     if any(w in tname.lower() for w in ["note", "company", "info", "summary", "population"]):
         for _, row in df.iterrows():
@@ -947,7 +948,22 @@ def _parse_table(
             if _ln_chk in _PLACEHOLDER_SURNAMES and (not _pl_chk or re.fullmatch(r"plan\s*\d+", _pl_chk)):
                 continue
         joined = " ".join(v.lower() for v in non_empty)
-        if joined.startswith(("total", "grand total", "count", "subtotal")):
+        if joined.startswith(("total", "totals", "grand total", "count", "subtotal")):
+            # If no subsequent row in this table has a valid DOB or gender, this is a trailing
+            # Totals/footer section (e.g. summary counts + instructions below Totals): archive
+            # trailing notes and stop parsing so prose lines are never ingested as employees.
+            has_later_person = False
+            for _, _fut_ser in _body_rows[_row_pos + 1:]:
+                _fr = _Row(hdr, _fut_ser)
+                if ("dob" in cols and parse_date(_fr.g("dob"))) or ("gender" in cols and std_gender(_fr.t("gender")) in ("M", "F")):
+                    has_later_person = True
+                    break
+            if not has_later_person:
+                for _, _fut_ser in _body_rows[_row_pos + 1:]:
+                    _fne = [clean(v) for v in _fut_ser.tolist() if clean(v)]
+                    if _fne:
+                        st.census.census_notes.append(" | ".join(_fne))
+                break
             continue
         if _DISCLAIMER_WORDS.search(joined) and len(non_empty) <= 3:
             st.census.census_notes.append(" | ".join(non_empty))
@@ -1091,6 +1107,25 @@ def _parse_table(
         first, last = _names(r)
         if not (first or last):
             continue
+        # Universal Section 8.1 / 10.1 prose & section-banner guard: reject single-cell section
+        # dividers, summary lines, or instructions (e.g. "— Active W-2 employees NOT on ... —",
+        # "How to complete this census", "Sources: ...") that lack person demographics.
+        _has_any_demo = bool(
+            ("dob" in cols and parse_date(r.g("dob")))
+            or ("gender" in cols and std_gender(r.t("gender")) in ("M", "F"))
+            or ("relationship" in cols and std_relationship(r.t("relationship")) in {"EE", "SP", "CH", "DP"})
+            or ("coverage" in cols and std_coverage(r.g("coverage")))
+        )
+        if not _has_any_demo and (not (first and last) or len(non_empty) == 1):
+            _cand_txt = f"{first} {last}".strip()
+            if (
+                re.search(r"[—–\|:=;\(\)]", _cand_txt)
+                or len(_cand_txt.split()) >= 4
+                or _cand_txt.endswith((".", "—", "–", ":"))
+                or not is_valid_person_name(_cand_txt)
+            ):
+                st.census.census_notes.append(" | ".join(non_empty))
+                continue
         rel_raw = r.t("relationship")
         rel = std_relationship(rel_raw) if "relationship" in cols else "EE"
         _rel_cov_typo = ""
@@ -1244,6 +1279,23 @@ def _parse_table(
         p.raw_data = {"file": fname, "table": tname, "row": series.to_dict(), "headers": list(hdr.labels)}
         p.coverage_associations.append(dict(cov_assoc))
         _standardise(p, values, True, st)
+        # Section 6 / 8.1: in a superseded older draft of a census whose FINAL version was already
+        # parsed, never resurrect removed draft-only rows that carry zero demographics and no active
+        # medical coverage/plan.
+        if superseded_draft and not _match_employee_by_name(st, p.first, p.last):
+            _has_demo_or_cov = bool(
+                p.dob or p.gender or p.zip or p.plan
+                or (p.coverage and p.coverage.upper() in ("EE", "ES", "EC", "FAM", "EF", "WO", "WP", "NE", "RC"))
+            )
+            if not _has_demo_or_cov:
+                log.info(
+                    "Skipping superseded draft-only employee '%s' from %s (no demographics/coverage; absent from FINAL census)",
+                    p.display, fname,
+                )
+                st.census.census_notes.append(
+                    f"Superseded draft employee '{p.display}' ({fname}) had no demographics/coverage and was absent from the FINAL census."
+                )
+                continue
         canon = _register_employee(p, fname, st, is_dep_listing=has_benefit_lines, tname=tname, is_non_med=is_non_med)
         canon.benefit_roster = canon.benefit_roster or is_roster
         last_emp = canon
@@ -1476,9 +1528,19 @@ def refine_non_enrolled_statuses(census: Census, reference_date=None,
 
     total_emps = len(census.employees)
     roster_emps = [e for e in census.employees if getattr(e, "benefit_roster", False)]
+    # Section 9 & 21: only treat a benefit roster as authoritative for inferring NE (Not Eligible)
+    # when that roster actually carries explicit eligibility-class or NE status structure — never
+    # fabricate NE merely because an active employee with blank medical coverage is absent from an
+    # enrollment-only plan list.
     roster_authoritative = bool(
         total_emps and roster_emps and len(roster_emps) * 2 >= total_emps
-        and any(not (e.plan and e.plan.upper() not in ("NA", "N/A")) for e in roster_emps))
+        and any(not (e.plan and e.plan.upper() not in ("NA", "N/A")) for e in roster_emps)
+        and any(
+            getattr(e, "eligibility_class", "")
+            or (clean(getattr(e, "cov_raw", "")) and (e.coverage or "").upper() == "NE")
+            for e in roster_emps
+        )
+    )
 
     _cat_counts: dict[str, int] = {}
     for e in census.employees:
@@ -2898,15 +2960,24 @@ def build_census(
     st = _State()
     if anchored_medical_plans:
         st.anchored_medical_plans.update(clean(p).lower().strip() for p in anchored_medical_plans if clean(p))
-    # Prioritize primary dedicated census spreadsheets over auxiliary documents
-    ordered_docs = sorted(
-        census_docs,
-        key=lambda d: (
-            0 if getattr(d, "path", None) and getattr(d.path, "suffix", "").lower() in (".xlsx", ".xlsm", ".xls", ".ods", ".csv") and "census" in d.name.lower()
-            else (1 if getattr(d, "path", None) and getattr(d.path, "suffix", "").lower() in (".xlsx", ".xlsm", ".xls", ".ods", ".csv")
-            else (2 if "census" in d.name.lower() else 3))
+    # Prioritize FINAL / Revised dedicated census spreadsheets ahead of drafts and auxiliary files (Section 6 / 8.1)
+    _FINAL_NAME_RE = re.compile(r"(?:^|[^a-z0-9])(final|revised|updated)(?:$|[^a-z0-9])", re.I)
+    _COMPILED_NAME_RE = re.compile(r"(?:^|[^a-z0-9])(compiled|enrollment)(?:$|[^a-z0-9])", re.I)
+
+    def _census_doc_sort_key(d: RawDoc) -> tuple[int, int]:
+        is_sheet = bool(getattr(d, "path", None) and getattr(d.path, "suffix", "").lower() in (".xlsx", ".xlsm", ".xls", ".ods", ".csv"))
+        nm_low = (d.name or "").lower()
+        is_final = bool(_FINAL_NAME_RE.search(nm_low))
+        is_compiled = bool(_COMPILED_NAME_RE.search(nm_low))
+        tier_primary = (
+            0 if is_sheet and "census" in nm_low
+            else (1 if is_sheet else (2 if "census" in nm_low else 3))
         )
-    )
+        version_rank = 0 if is_final else (1 if is_compiled else 2)
+        return (tier_primary, version_rank)
+
+    ordered_docs = sorted(census_docs, key=_census_doc_sort_key)
+    final_census_emp_keys: set[tuple[str, str]] = set()
     for doc in ordered_docs:
         used_any = False
         st.current_doc_ext = (
@@ -2920,6 +2991,31 @@ def build_census(
         # 1. High-Fidelity Tabular Parsing (for structured Excel/CSV censuses with recognized headers)
         # Direct column alignment is used for tabular sheets to guarantee zero dropped records and zero token truncation on large enterprise rosters
         tables = _prepare_doc_tables(doc)
+        _doc_is_final = bool(_FINAL_NAME_RE.search(doc.name or ""))
+        _doc_is_superseded_draft = False
+        if (
+            not _doc_is_final
+            and final_census_emp_keys
+            and not _COMPILED_NAME_RE.search(doc.name or "")
+            and st.current_doc_ext in (".xlsx", ".xlsm", ".xls", ".ods", ".csv")
+        ):
+            # Measure employee overlap against already-parsed FINAL census to detect earlier drafts
+            # of the same roster (multi-entity censuses have ~0% overlap and stay untouched).
+            _cand_keys: set[tuple[str, str]] = set()
+            for _, _tdf in tables:
+                _thdr = detect_header(_tdf)
+                if not _thdr:
+                    continue
+                for _, _tser in body(_tdf, _thdr).iterrows():
+                    _tf, _tl = _names(_Row(_thdr, _tser))
+                    if _tf and _tl:
+                        _cand_keys.add(name_key(_tf, _tl))
+            if _cand_keys and (len(_cand_keys & final_census_emp_keys) / max(1, len(_cand_keys))) >= 0.50:
+                _doc_is_superseded_draft = True
+                log.info(
+                    "Detected earlier draft census '%s' (%.0f%% overlap with FINAL census); blank-demographic draft-only rows will not override FINAL.",
+                    doc.name, 100.0 * len(_cand_keys & final_census_emp_keys) / max(1, len(_cand_keys)),
+                )
         doc_has_explicit_bp_census_sheet = bool(
             blueprint is not None
             and any(
@@ -2960,6 +3056,7 @@ def build_census(
                     continue
                 parsed_ok = _parse_table(
                     doc, tname, tdf, st, force_llm_remap=force_llm_remap, blueprint_schema=bp_sc,
+                    superseded_draft=_doc_is_superseded_draft,
                 )
                 if parsed_ok:
                     used_any = True
@@ -3010,6 +3107,10 @@ def build_census(
             st.census.files_used.append(doc.name)
             if st.current_doc_ext in (".xlsx", ".xlsm", ".xls", ".ods", ".csv") and st.employees:
                 st.has_spreadsheet_employees = True
+                if _doc_is_final:
+                    for _fe in st.employees:
+                        if _fe.first and _fe.last:
+                            final_census_emp_keys.add(name_key(_fe.first, _fe.last))
         else:
             log.warning("No census table recognised in %s", doc.name)
 

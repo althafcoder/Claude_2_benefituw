@@ -228,3 +228,53 @@ def test_carrier_enrollment_detail_roster_isolates_medical_and_builds_invoice_do
     assert len(inv_docs[0].records) == 3
     assert {r.plan for r in inv_docs[0].records} == {"PPO 30-2500 RX"}
 
+
+def test_prose_banners_totals_footer_superseded_draft_and_no_fabricated_ne():
+    from census_builder import build_census, refine_non_enrolled_statuses
+
+    hdr = ["#", "Last Name", "First Name", "Relationship", "Gender", "DOB", "ZIP", "Medical Coverage"]
+    draft_rows = [
+        hdr,
+        ["1", "Trepel", "Daniel", "Employee", "M", "08/29/1994", "33140", "EE"],
+        ["2", "Eisenacher", "Mark", "Employee", "M", "07/26/1983", "33140", "Waived"],
+        ["", "— Active W-2 employees NOT on current UHC plan (added from ADP list) —", "", "", "", "", "", ""],
+        ["3", "Bennett", "William J", "Employee", "", "", "", ""],
+        ["4", "Shamsey", "Samuel", "Employee", "", "", "", ""],
+        ["5", "Torres", "Chloe", "Employee", "", "", "", ""],
+        ["", "Totals", "", "", "", "", "", ""],
+        ["", "Active W-2 employees: 30 | Dependents: 11 | Total members: 41", "", "", "", "", "", ""],
+        ["", "How to complete this census", "", "", "", "", "", ""],
+        ["", "Sources: UHC renewal (11/03/2026) for the 23 enrolled; ADP active list.", "", "", "", "", "", ""],
+    ]
+    final_rows = [
+        hdr,
+        ["1", "Trepel", "Daniel", "Employee", "M", "08/29/1994", "33140", "EE"],
+        ["2", "Eisenacher", "Mark", "Employee", "M", "07/26/1983", "33140", "Waived"],
+        ["3", "Bennett", "William J", "Employee", "M", "07/05/1979", "29115", ""],
+        ["4", "Arce", "Chloe", "Employee", "F", "06/01/1994", "33186", ""],
+    ]
+    compiled_rows = [
+        ["Last Name", "First Name", "Relationship", "Gender", "DOB", "Medical", "Plan"],
+        ["Trepel", "Daniel", "Employee", "M", "08/29/1994", "EE", "EP9Z"],
+        ["Ficken", "Anna Maria", "Employee", "F", "11/09/1987", "EE", "EP9Z"],
+    ]
+
+    d_draft = RawDoc(path=Path("LoanBud_Census_30_for_Quoting.xlsx"), ext=".xlsx", text="", tables=[RawTable(name="Census", df=pd.DataFrame(draft_rows))])
+    d_final = RawDoc(path=Path("LoanBud_Census_for_Quoting_FINAL.xlsx"), ext=".xlsx", text="", tables=[RawTable(name="Census", df=pd.DataFrame(final_rows))])
+    d_comp = RawDoc(path=Path("Loanbud_Inc_Compiled_Census.xlsx"), ext=".xlsx", text="", tables=[RawTable(name="Census", df=pd.DataFrame(compiled_rows))])
+
+    census, _ = build_census([d_draft, d_final, d_comp])
+    refine_non_enrolled_statuses(census)
+
+    emp_names = sorted(e.display for e in census.employees)
+    assert emp_names == ["Anna Maria Ficken", "Chloe Arce", "Daniel Trepel", "Mark Eisenacher", "William J Bennett"]
+    # Blank-coverage employees from FINAL must stay blank (Coverage Not Determined), NOT fabricated as NE
+    by_name = {e.display: e for e in census.employees}
+    assert by_name["William J Bennett"].coverage == ""
+    assert by_name["Chloe Arce"].coverage == ""
+    assert by_name["Mark Eisenacher"].coverage == "WO"
+    assert by_name["Anna Maria Ficken"].coverage == "EE"
+    # Trailing notes preserved in census_notes, not as employees
+    assert any("Active W-2 employees: 30" in n for n in census.census_notes)
+
+

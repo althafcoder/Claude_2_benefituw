@@ -70,7 +70,7 @@ FIELD_ALIASES: dict[str, list[str]] = {
                  "medical1coveragelevel", "medicalcoveragetier", "medical1coveragetier", "medical1tier", "medical1election",
                  "medicalcoveragelevel", "currentanticipatedhealthcoveragelevel", "anticipatedhealthcoveragelevel",
                  "currenthealthcoveragelevel", "currentanticipatedcoveragelevel", "currentenrollmenttier",
-                 "tierratebasis", "enrollmenttiercurrent"],
+                 "tierratebasis", "enrollmenttiercurrent", "medical"],
     "status": ["status", "employeestatus", "memberstatus", "billingstatus", "policystatus",
                "enrollmentstatus", "enrolled", "coveragestatus", "medicalstatus", "medicalenrollment",
                "employeesstatus", "employeesstatusftfulltimeptparttime", "employeestatusftfulltimeptparttime",
