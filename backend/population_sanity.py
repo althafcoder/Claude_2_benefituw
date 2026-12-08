@@ -213,8 +213,31 @@ def evaluate_population_sanity(
             and inv_count > 0
             and (abs(emp_count - inv_count) <= 3 or (0.5 <= (emp_count / inv_count) <= 2.5))
         )
+        # When all parsed employees are 100% demographically clean (valid first, last, DOB, gender)
+        # with zero unassigned dependents and zero structural anomalies, a headcount divergence against
+        # an RFP/GHQ/pivot figure is a cross-document discrepancy to flag (warning), NOT a technical
+        # parse failure that should withhold the Excel workbook (Sections 26 & 28).
+        all_emps_demographically_clean = bool(
+            emp_count > 0
+            and all(
+                getattr(e, "dob", None) is not None
+                and bool(str(getattr(e, "gender", "") or "").strip())
+                and bool(str(getattr(e, "first", "") or "").strip())
+                and bool(str(getattr(e, "last", "") or "").strip())
+                for e in emps
+            )
+        )
+        has_structural_issue = bool(
+            any(i.severity == "critical" for i in issues)
+            or (emp_count >= 5 and (dep_count + unassigned_count) / emp_count > 3.5)
+        )
+        clean_census_override = bool(
+            all_emps_demographically_clean
+            and not has_structural_issue
+            and unassigned_count == 0
+        )
         if not total_matches and ((ratio >= 1.5 and diff >= 5) or (ratio <= 0.5 and -diff >= 5)):
-            sev = "warning" if invoice_confirms_smaller_census else "critical"
+            sev = "warning" if (invoice_confirms_smaller_census or clean_census_override) else "critical"
             issues.append(SanityIssue(
                 code="STATED_HEADCOUNT_DIVERGENCE",
                 severity=sev,
@@ -224,7 +247,11 @@ def evaluate_population_sanity(
                     + (
                         "consistent with medical invoice subscriber count (likely FT-only census omitting part-time staff); please confirm headcount."
                         if invoice_confirms_smaller_census
-                        else "check for duplicated rows or mis-classified employee/dependent records."
+                        else (
+                            "census rows are structurally clean; workbook delivered and headcount variance flagged for broker confirmation."
+                            if clean_census_override
+                            else "check for duplicated rows or mis-classified employee/dependent records."
+                        )
                     )
                 ),
                 details={

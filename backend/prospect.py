@@ -351,9 +351,13 @@ def _text_fill(merged: dict, primary_docs: list[RawDoc], fallback_docs: list[Raw
         val = _harvest(_EIN_RE, primary_docs) or _harvest(_EIN_RE, fallback_docs)
         merged["ein"] = val
     if not merged.get("ft_employees"):
+        _ACRO_TOTAL_EE_RE = re.compile(
+            r"(?:^|\n)\s*(?:total\s*(?:#\s*)?(?:ee|ees|employees?)|#?\s*full[\s\-]*time\s*(?:ee|ees|employees?))\s*:\s*(\d{1,5})\b",
+            re.I,
+        )
         for d in primary_docs:
             txt_d = d.text or ""
-            m = _FT_RE.search(txt_d) or _FULLTIME_RE.search(txt_d)
+            m = _FT_RE.search(txt_d) or _FULLTIME_RE.search(txt_d) or _ACRO_TOTAL_EE_RE.search(txt_d)
             if m:
                 merged["ft_employees"] = int(m.group(1))
                 merged["ft_employees_source"] = d.name
@@ -363,10 +367,19 @@ def _text_fill(merged: dict, primary_docs: list[RawDoc], fallback_docs: list[Raw
                 break
     if not merged.get("ft_employees"):
         # Grid / spreadsheet layouts: label cell in one row, value in the same column below.
-        hit = _grid_label_value(_FT_LABEL_CELL_RE, primary_docs) or _grid_label_value(_FT_LABEL_CELL_RE, fallback_docs)
+        # Exclude census/roster spreadsheets from fallback_docs so unrefreshed PivotTable / Summary
+        # tabs left over from recycled PEO templates (e.g. 45 vs 4 real rows) never override headcount.
+        non_census_fallback = [
+            d for d in fallback_docs
+            if not (
+                str(getattr(d, "ext", "") or "").lower() in (".xlsx", ".xlsm", ".xls", ".ods", ".csv")
+                and re.search(r"(census|roster|enroll|benefit)", getattr(d, "name", "") or "", re.I)
+            )
+        ]
+        hit = _grid_label_value(_FT_LABEL_CELL_RE, primary_docs) or _grid_label_value(_FT_LABEL_CELL_RE, non_census_fallback)
         if hit:
             merged["ft_employees"], merged["ft_employees_source"] = hit
-            pt_hit = _grid_label_value(_PT_LABEL_CELL_RE, primary_docs) or _grid_label_value(_PT_LABEL_CELL_RE, fallback_docs)
+            pt_hit = _grid_label_value(_PT_LABEL_CELL_RE, primary_docs) or _grid_label_value(_PT_LABEL_CELL_RE, non_census_fallback)
             if pt_hit:
                 merged["pt_employees"] = pt_hit[0]
     if merged.get("ft_employees") and not merged.get("ft_employees_source"):

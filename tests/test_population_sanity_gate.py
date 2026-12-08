@@ -161,3 +161,45 @@ def test_ft_only_census_confirmed_by_invoice_or_declared_pt_is_not_blocked():
     assert not rep2.blocked
 
 
+def test_clean_small_census_vs_stale_pivot_headcount_warns_without_blocking():
+    """Live regression (Brown Insurance Group): 4 demographically clean employees with 0 unassigned
+    dependents vs stale template pivot figure (45) must emit a warning, NOT withhold Excel."""
+    from prospect import _text_fill
+    import pandas as pd
+
+    # 1. Verify Fix #1: AcroForm 'Total  EE: 4' wins and stale census .xlsm pivot '45' is ignored
+    rfp_doc = RawDoc(
+        path=Path("Integrity RFP-Brown Insurance Group.pdf"),
+        ext=".pdf",
+        tables=[],
+        text="--- [INTERACTIVE FORM FIELDS] ---\nLegal Company Name: Brown Insurance Group, Inc.\nTotal  EE: 4\n",
+    )
+    stale_pivot = pd.DataFrame([["Full-time Employees", "", 45]])
+    census_xlsm = RawDoc(
+        path=Path("Updated IntegrityPEO Census.xlsm"),
+        ext=".xlsm",
+        tables=[RawTable("Summary", stale_pivot)],
+        text="",
+    )
+    merged: dict = {}
+    _text_fill(merged, primary_docs=[rfp_doc], fallback_docs=[census_xlsm])
+    assert merged.get("ft_employees") == 4
+    assert merged.get("ft_employees_source") == "Integrity RFP-Brown Insurance Group.pdf"
+
+    # Even if RFP lacked Total EE, stale pivot inside census .xlsm must NOT set ft_employees=45
+    merged2: dict = {}
+    _text_fill(merged2, primary_docs=[], fallback_docs=[census_xlsm])
+    assert merged2.get("ft_employees") is None
+
+    # 2. Verify Fix #2: Structurally clean 4-EE census vs 45 stated headcount -> warning, not blocked
+    emps = [_make_person("EE", f"Emp{i}", "Brown", cov="EE") for i in range(4)]
+    for e in emps:
+        e.gender = "M"
+    census = Census(people=emps)
+    pr_stale = Prospect(ft_employees=45, ft_employees_source="Stale_Pivot.xlsm")
+    rep = evaluate_population_sanity(census, prospect=pr_stale, invoice_records=[])
+    assert not rep.blocked
+    assert any(i.code == "STATED_HEADCOUNT_DIVERGENCE" and i.severity == "warning" for i in rep.issues)
+
+
+
