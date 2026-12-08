@@ -226,6 +226,15 @@ class LocalPromptCache:
 
             # Log reuse with token savings
             saved_tokens = tokens_saved if tokens_saved > 0 else (len(prompt) // 4)
+            try:
+                from usage_tracker import record_local_cache_hit
+                record_local_cache_hit(
+                    step_name=step_name or "llm_extraction",
+                    model=model,
+                    tokens_saved_estimate=saved_tokens,
+                )
+            except Exception:
+                pass
             log_local_hit(
                 step_name=step_name or "llm_extraction",
                 prompt_hash=prompt_hash,

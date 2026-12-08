@@ -66,5 +66,6 @@ if __name__ == "__main__":
         "level": "INFO",
     }
 
-    print(f"\nStarting Census Agent UI on http://{host}:{port} ...\n")
+    browse_host = "localhost" if host in ("0.0.0.0", "::", "") else host
+    print(f"\nStarting Census Agent UI on http://{browse_host}:{port} (bound to {host}:{port}) ...\n")
     uvicorn.run("api:app", host=host, port=port, reload=True, app_dir=str(backend), log_config=log_config)

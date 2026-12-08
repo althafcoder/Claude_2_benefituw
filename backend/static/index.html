@@ -46,6 +46,14 @@
         </svg>
         <span>Test Sample Data</span>
       </button>
+      <button class="btn btn-secondary btn-sm" id="btn-usage-history"
+        title="View per-prospect Anthropic API call counts, tokens, and USD cost history">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <line x1="12" y1="1" x2="12" y2="23"></line>
+          <path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"></path>
+        </svg>
+        <span>Usage &amp; Cost</span>
+      </button>
       <a href="/swagger" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-sm" id="btn-swagger"
         title="Open Interactive Swagger API Documentation" style="text-decoration: none;">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -337,6 +345,26 @@
             </div>
           </div>
 
+          <!-- API Usage & Cost Summary Strip -->
+          <div id="usage-cost-strip" style="display: none; margin: 14px 0 18px; padding: 12px 16px; border-radius: 12px; border: 1px solid rgba(99, 102, 241, 0.28); background: rgba(99, 102, 241, 0.08); align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px;">
+            <div style="display: flex; flex-wrap: wrap; gap: 18px; align-items: center; font-size: 0.85rem;">
+              <strong style="color: var(--text-primary);">API Usage &amp; Cost</strong>
+              <span>Calls: <strong id="u-api-calls" style="font-family: var(--font-mono);">0</strong></span>
+              <span>Cache Hits: <strong id="u-cache-hits" style="font-family: var(--font-mono);">0</strong></span>
+              <span>Tokens: <strong id="u-total-tokens" style="font-family: var(--font-mono);">0</strong></span>
+              <span>Final Cost: <strong id="u-total-cost" style="font-family: var(--font-mono); color: var(--emerald);">$0.0000</strong></span>
+              <span>Cache Savings: <strong id="u-cache-savings" style="font-family: var(--font-mono); color: var(--cyan);">$0.0000</strong></span>
+            </div>
+            <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+              <a href="/api/usage/report.xlsx" class="btn btn-secondary btn-sm" id="btn-download-usage-report" download style="text-decoration: none;">
+                <span>Master Cost Report (.xlsx)</span>
+              </a>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-open-usage-from-run">
+                <span>All Prospects History</span>
+              </button>
+            </div>
+          </div>
+
           <!-- Result Tabs -->
           <div class="result-tabs-nav">
             <button class="result-tab active" data-target="tab-res-summary">Exception Summary</button>
@@ -451,10 +479,51 @@
     </div>
   </div>
 
+  <!-- Usage & Cost History Modal -->
+  <div class="modal-overlay" id="usage-modal" style="display: none;">
+    <div class="modal-container" style="max-width: 960px;">
+      <div class="modal-header">
+        <div>
+          <h3 class="modal-title">Prospect API Usage &amp; Cost History</h3>
+          <p class="modal-subtitle" id="usage-modal-sub">Loading cumulative totals...</p>
+        </div>
+        <button class="modal-close" id="usage-modal-close" title="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="modal-toolbar" style="flex-wrap: wrap; gap: 10px;">
+          <span class="modal-hint" id="usage-modal-totals">Total Runs: 0 | Total Cost: $0.0000</span>
+          <div style="display: flex; gap: 8px;">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-usage">Refresh</button>
+            <a href="/api/usage/report.xlsx" class="btn btn-primary btn-sm" download style="text-decoration: none;">Download Master Report (.xlsx)</a>
+          </div>
+        </div>
+        <div class="table-container" style="max-height: 460px; overflow-y: auto;">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Date (UTC)</th>
+                <th>Prospect</th>
+                <th>API Calls</th>
+                <th>Cache Hits</th>
+                <th>Total Tokens</th>
+                <th>Final Cost</th>
+                <th>Saved</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="usage-history-body">
+              <tr><td colspan="8" style="text-align: center; color: var(--text-muted);">No runs recorded yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Notification -->
   <div class="toast" id="toast"></div>
 
-  <script src="/static/app.js?v=20261111_all_files"></script>
+  <script src="/static/app.js?v=20261208_usage"></script>
 </body>
 
 </html>

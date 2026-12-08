@@ -561,7 +561,13 @@ def extract_json(
         try:
             from caching import record_anthropic_usage
             step_name = _CURRENT_STEP.get() or "llm_extraction"
-            record_anthropic_usage(getattr(resp, "usage", None), step_name=step_name, latency_sec=latency_sec)
+            record_anthropic_usage(
+                getattr(resp, "usage", None),
+                step_name=step_name,
+                latency_sec=latency_sec,
+                model=ANTHROPIC_MODEL,
+                file_name=_CURRENT_FILE.get() or "",
+            )
         except Exception as _rec_err:
             log.debug("Anthropic cache telemetry skipped: %s", _rec_err)
 

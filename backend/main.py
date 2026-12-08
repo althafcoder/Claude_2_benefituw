@@ -69,6 +69,95 @@ def run_pipeline(
     tracer: DiagnosticTracer | None = None,
     case_id: str | None = None,
     enable_learning: bool = True,
+    source_channel: str = "",
+) -> dict:
+    """Execute the full medical submission pipeline with passive per-prospect API/cost tracking."""
+    # Avoid polluting production usage DB during automated pytest runs unless explicitly configured
+    _track_usage = not (os.getenv("PYTEST_CURRENT_TEST") and not os.getenv("CENSUS_USAGE_DB_PATH"))
+    _usage_token = None
+    _channel = source_channel or ("golden_set" if (case_id or "").startswith("golden_") else "cli")
+    if _track_usage:
+        try:
+            from usage_tracker import start_prospect_run
+            _, _usage_token = start_prospect_run(case_id=case_id or "", source_channel=_channel)
+        except Exception as _ut_err:
+            log.debug("Usage tracker start skipped: %s", _ut_err)
+
+    res: dict | None = None
+    _run_err: Exception | None = None
+    try:
+        res = _run_pipeline_impl(
+            source=source,
+            output_dir=output_dir,
+            bypass_cache=bypass_cache,
+            tracer=tracer,
+            case_id=case_id,
+            enable_learning=enable_learning,
+        )
+        return res
+    except Exception as exc:
+        _run_err = exc
+        raise
+    finally:
+        if _track_usage and _usage_token is not None:
+            try:
+                from usage_tracker import finish_prospect_run
+                if res is not None:
+                    _out_f = res.get("output_file")
+                    _wb_ok = bool(_out_f and Path(str(_out_f)).exists())
+                    _aud = res.get("audit") or {}
+                    _status = "completed" if _wb_ok else "withheld"
+                    _u_sum = finish_prospect_run(
+                        _usage_token,
+                        prospect_name=res.get("prospect_name") or res.get("company") or "",
+                        carrier=res.get("carrier") or "",
+                        state=res.get("state") or "",
+                        status=_status,
+                        workbook_generated=_wb_ok,
+                        employees_count=int(_aud.get("out_employees", 0) or 0),
+                        dependents_count=int(_aud.get("out_dependents", 0) or 0),
+                    )
+                    res["usage_summary"] = _u_sum
+                else:
+                    _u_sum = finish_prospect_run(
+                        _usage_token,
+                        prospect_name=case_id or "Failed Run",
+                        status="error",
+                        workbook_generated=False,
+                    )
+                if _u_sum:
+                    log.info(
+                        "[USAGE & COST] Prospect: %s | API Calls: %d (Local Cache Hits: %d) | Model: %s",
+                        _u_sum.get("prospect_name", ""),
+                        _u_sum.get("total_api_calls", 0),
+                        _u_sum.get("total_local_cache_hits", 0),
+                        _u_sum.get("model", ""),
+                    )
+                    log.info(
+                        "               Tokens: In=%s | CacheWrite=%s | CacheRead=%s | Out=%s | Total=%s",
+                        f"{_u_sum.get('uncached_input_tokens', 0):,}",
+                        f"{_u_sum.get('cache_write_tokens', 0):,}",
+                        f"{_u_sum.get('cache_read_tokens', 0):,}",
+                        f"{_u_sum.get('output_tokens', 0):,}",
+                        f"{_u_sum.get('total_tokens', 0):,}",
+                    )
+                    log.info(
+                        "               Final Cost: $%.4f (Saved $%.4f via caching) | Updated %s",
+                        float(_u_sum.get("total_cost_usd", 0.0)),
+                        float(_u_sum.get("cache_savings_usd", 0.0)),
+                        Path(_u_sum.get("report_path", "Prospect_API_Usage_Report.xlsx")).name,
+                    )
+            except Exception as _uf_err:
+                log.debug("Usage tracker finish skipped: %s", _uf_err)
+
+
+def _run_pipeline_impl(
+    source: Path | list[Path | str] = C.INPUT_DIR,
+    output_dir: Path = C.OUTPUT_DIR,
+    bypass_cache: bool = False,
+    tracer: DiagnosticTracer | None = None,
+    case_id: str | None = None,
+    enable_learning: bool = True,
 ) -> dict:
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)

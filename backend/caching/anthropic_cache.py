@@ -113,9 +113,12 @@ def record_anthropic_usage(
     usage: Any,
     step_name: str,
     latency_sec: float,
+    model: str = "",
+    file_name: str = "",
 ) -> dict[str, int]:
     """Inspect Anthropic response usage and record cache hits, writes, or misses.
 
+    Also forwards exact token counts to `usage_tracker` (passive per-prospect DB).
     Returns dict of token metrics.
     """
     if usage is None:
@@ -149,6 +152,21 @@ def record_anthropic_usage(
             output_tokens=output_tokens,
             latency_sec=latency_sec,
         )
+
+    try:
+        from usage_tracker import record_api_call
+        record_api_call(
+            step_name=step_name,
+            model=model,
+            uncached_input_tokens=input_tokens,
+            cache_write_tokens=cache_creation,
+            cache_read_tokens=cache_read,
+            output_tokens=output_tokens,
+            latency_sec=latency_sec,
+            file_name=file_name,
+        )
+    except Exception:
+        pass
 
     return {
         "input_tokens": input_tokens,

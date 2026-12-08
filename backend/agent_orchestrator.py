@@ -490,7 +490,13 @@ SUBMISSION DIGEST ({len(docs)} files):
                 resp = client.messages.create(**create_kwargs)
                 try:
                     from caching import record_anthropic_usage
-                    record_anthropic_usage(getattr(resp, "usage", None), step_name="agent_intake_blueprint", latency_sec=time.perf_counter() - t_call)
+                    record_anthropic_usage(
+                        getattr(resp, "usage", None),
+                        step_name="agent_intake_blueprint",
+                        latency_sec=time.perf_counter() - t_call,
+                        model=ANTHROPIC_MODEL,
+                        file_name="whole_submission",
+                    )
                 except Exception:
                     pass
 
@@ -736,7 +742,13 @@ DELIVERABLE SNAPSHOT & SOURCE GROUND TRUTH:
             )
             try:
                 from caching import record_anthropic_usage
-                record_anthropic_usage(getattr(resp, "usage", None), step_name="workbook_auditor", latency_sec=time.perf_counter() - t_call)
+                record_anthropic_usage(
+                    getattr(resp, "usage", None),
+                    step_name="workbook_auditor",
+                    latency_sec=time.perf_counter() - t_call,
+                    model=ANTHROPIC_MODEL,
+                    file_name=wb_name,
+                )
             except Exception:
                 pass
             try:
@@ -1049,6 +1061,7 @@ YOUR TASK (use `run_python` — `FILES`, `TABLES`, `TEXTS`, `list_files()`, `she
     try:
         with PythonSandboxSession(docs) as sandbox:
             for turn in range(max_turns):
+                t_call = time.perf_counter()
                 resp = client.messages.create(
                     model=ANTHROPIC_MODEL,
                     max_tokens=6144,
@@ -1057,6 +1070,17 @@ YOUR TASK (use `run_python` — `FILES`, `TABLES`, `TEXTS`, `list_files()`, `she
                     tools=[_RUN_PYTHON_TOOL, confirm_tool],
                     messages=messages,
                 )
+                try:
+                    from caching import record_anthropic_usage
+                    record_anthropic_usage(
+                        getattr(resp, "usage", None),
+                        step_name="sanity_gate_python_census",
+                        latency_sec=time.perf_counter() - t_call,
+                        model=ANTHROPIC_MODEL,
+                        file_name="whole_submission",
+                    )
+                except Exception:
+                    pass
                 try:
                     from core.universal_token_monitor import track_usage
                     track_usage(
@@ -1332,6 +1356,7 @@ SUBMISSION DIGEST ({len(docs)} files):
     try:
         with PythonSandboxSession(docs) as sandbox:
             for turn in range(max_turns):
+                t_call = time.perf_counter()
                 resp = client.messages.create(
                     model=ANTHROPIC_MODEL,
                     max_tokens=8192,
@@ -1340,6 +1365,17 @@ SUBMISSION DIGEST ({len(docs)} files):
                     tools=[_RUN_PYTHON_TOOL, confirm_tool],
                     messages=messages,
                 )
+                try:
+                    from caching import record_anthropic_usage
+                    record_anthropic_usage(
+                        getattr(resp, "usage", None),
+                        step_name="agent_python_first_build",
+                        latency_sec=time.perf_counter() - t_call,
+                        model=ANTHROPIC_MODEL,
+                        file_name="whole_submission",
+                    )
+                except Exception:
+                    pass
                 try:
                     from core.universal_token_monitor import track_usage
                     track_usage(
@@ -1567,6 +1603,7 @@ SUBMISSION DIGEST ({len(docs)} files):
     try:
         with PythonSandboxSession(docs) as sandbox:
             for turn in range(max_turns):
+                t_call = time.perf_counter()
                 resp = client.messages.create(
                     model=ANTHROPIC_MODEL,
                     max_tokens=8192,
@@ -1575,6 +1612,17 @@ SUBMISSION DIGEST ({len(docs)} files):
                     tools=[_RUN_PYTHON_TOOL, confirm_tool],
                     messages=messages,
                 )
+                try:
+                    from caching import record_anthropic_usage
+                    record_anthropic_usage(
+                        getattr(resp, "usage", None),
+                        step_name="auditor_python_repair",
+                        latency_sec=time.perf_counter() - t_call,
+                        model=ANTHROPIC_MODEL,
+                        file_name="whole_submission",
+                    )
+                except Exception:
+                    pass
                 try:
                     from core.universal_token_monitor import track_usage
                     track_usage(

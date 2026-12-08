@@ -130,6 +130,10 @@ tags_metadata = [
         "name": "System Health",
         "description": "Health check and system dependency status (Anthropic Claude API, Poppler OCR).",
     },
+    {
+        "name": "Usage & Cost Tracking",
+        "description": "Per-prospect Anthropic API call counts, token usage, USD cost history, and single auto-updated master Excel report.",
+    },
 ]
 
 def _periodic_prompt_cache_clear(interval_seconds: float, stop_event: threading.Event) -> None:
@@ -262,6 +266,7 @@ class PipelineResponse(BaseModel):
     instructions_doc: Optional[str] = Field(None, description="Active official instruction document")
     learning_engine: Optional[dict] = Field(default_factory=dict, description="Learning Engine validation report and audit status")
     delivery_gate: Optional[dict] = Field(default_factory=dict, description="Section 30.15 saved-workbook delivery gate verification outcome")
+    usage_summary: Optional[dict] = Field(default_factory=dict, description="Per-prospect Anthropic API call, token, and USD cost summary")
 
 
 class ExtractedFileItem(BaseModel):
@@ -503,6 +508,7 @@ def _pipeline_response(res: dict) -> dict:
         "classified_docs": res.get("classified_docs", []),
         "extracted_text_dir": res.get("extracted_text_dir", str(C.EXTRACTED_TEXT_DIR)),
         "instructions_doc": res.get("instructions_doc") or get_instruction_doc_name(),
+        "usage_summary": res.get("usage_summary") or {},
     }
 
 
@@ -517,12 +523,12 @@ def _prepare_pipeline_env():
 PIPELINE_TIMEOUT_SECONDS = int(os.environ.get("CENSUS_PIPELINE_TIMEOUT", "900"))
 
 
-async def _run_pipeline_offloaded(run_pipeline, *args):
+async def _run_pipeline_offloaded(run_pipeline, *args, **kwargs):
     """Run the blocking pipeline in a worker thread so the event loop keeps serving other APIs,
     and fail the request (HTTP 504) instead of hanging forever if it exceeds the timeout."""
     import asyncio
     try:
-        return await asyncio.wait_for(asyncio.to_thread(run_pipeline, *args), timeout=PIPELINE_TIMEOUT_SECONDS)
+        return await asyncio.wait_for(asyncio.to_thread(run_pipeline, *args, **kwargs), timeout=PIPELINE_TIMEOUT_SECONDS)
     except asyncio.TimeoutError:
         log.error("Census pipeline exceeded %ss and was abandoned; other APIs remain available.", PIPELINE_TIMEOUT_SECONDS)
         raise HTTPException(status_code=504, detail=f"Census pipeline timed out after {PIPELINE_TIMEOUT_SECONDS}s.")
@@ -592,7 +598,7 @@ async def process_files(
             pass
 
         log.info(">>> [API] Starting Census Comparison Pipeline on %d files...", len(pipeline_paths))
-        res = await _run_pipeline_offloaded(run_pipeline, pipeline_paths, C_local.OUTPUT_DIR)
+        res = await _run_pipeline_offloaded(run_pipeline, pipeline_paths, C_local.OUTPUT_DIR, source_channel="web_ui")
         out_file = Path(res["output_file"]) if res.get("output_file") else None
         txt_file = Path(res["txt_file"]) if res.get("txt_file") else None
 
@@ -672,7 +678,7 @@ async def test_folder(req: FolderTestRequest, request: Request = None):
         pass
 
     try:
-        res = await _run_pipeline_offloaded(run_pipeline, p, C_local.OUTPUT_DIR)
+        res = await _run_pipeline_offloaded(run_pipeline, p, C_local.OUTPUT_DIR, source_channel="folder_test")
         out_file = Path(res["output_file"]) if res.get("output_file") else None
         txt_file = Path(res["txt_file"]) if res.get("txt_file") else None
 
@@ -743,7 +749,7 @@ async def test_sample(request: Request = None):
         pass
 
     try:
-        res = run_pipeline(C_local.INPUT_DIR, C_local.OUTPUT_DIR)
+        res = run_pipeline(C_local.INPUT_DIR, C_local.OUTPUT_DIR, source_channel="sample_test")
 
         try:
             from database.poc_db import log_universal
@@ -893,4 +899,59 @@ async def legacy_process(files: list[UploadFile] = File(...)):
         )
     finally:
         shutil.rmtree(work, ignore_errors=True)
+
+
+@app.get(
+    "/api/usage/runs",
+    tags=["Usage & Cost Tracking"],
+    summary="List Prospect API Usage & Cost History",
+    description="Return cumulative totals and per-prospect run history (API calls, local cache hits, tokens, USD cost).",
+)
+def api_usage_runs(limit: int = Query(100, ge=1, le=2000)):
+    """List recorded prospect runs and aggregate API usage/cost totals."""
+    from usage_tracker import get_overall_totals, list_runs
+
+    return {
+        "totals": get_overall_totals(),
+        "runs": list_runs(limit=limit),
+        "report_download_url": "/api/usage/report.xlsx",
+    }
+
+
+@app.get(
+    "/api/usage/runs/{run_id}",
+    tags=["Usage & Cost Tracking"],
+    summary="Get Single Prospect Run API Call Breakdown",
+    description="Return full run metadata and step-by-step API call records for a specific run_id.",
+)
+def api_usage_run_detail(run_id: str):
+    """Fetch a single prospect run with its step-by-step API call breakdown."""
+    from usage_tracker import get_run_detail
+
+    detail = get_run_detail(run_id)
+    if not detail:
+        raise HTTPException(status_code=404, detail=f"Usage run '{run_id}' not found.")
+    return detail
+
+
+@app.get(
+    "/api/usage/report.xlsx",
+    tags=["Usage & Cost Tracking"],
+    summary="Download Master API Usage & Cost Excel Report",
+    description="Atomically refreshes and downloads the single living master Excel report (`Prospect_API_Usage_Report.xlsx`).",
+)
+def api_usage_report_xlsx():
+    """Refresh and download the single master Excel report."""
+    from usage_tracker import rebuild_master_usage_report
+
+    report_path = rebuild_master_usage_report()
+    if not report_path.exists():
+        raise HTTPException(status_code=500, detail="Master usage report could not be generated.")
+    return FileResponse(
+        report_path,
+        filename="Prospect_API_Usage_Report.xlsx",
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+    )
+
 

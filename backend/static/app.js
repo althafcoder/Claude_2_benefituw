@@ -443,6 +443,22 @@ document.addEventListener("DOMContentLoaded", () => {
       document.getElementById("m-tier-mismatches").textContent = counters.tier_mismatch ?? 0;
       document.getElementById("m-duplicates").textContent = audit.duplicate_employees ?? counters.duplicate_employees ?? 0;
 
+      // Per-run API Usage & Cost summary strip
+      const usageStrip = document.getElementById("usage-cost-strip");
+      const u = data.usage_summary || {};
+      if (usageStrip) {
+        if (u && (u.run_id || u.total_api_calls !== undefined || u.total_cost_usd !== undefined)) {
+          usageStrip.style.display = "flex";
+          document.getElementById("u-api-calls").textContent = (u.total_api_calls ?? 0).toLocaleString();
+          document.getElementById("u-cache-hits").textContent = (u.total_local_cache_hits ?? 0).toLocaleString();
+          document.getElementById("u-total-tokens").textContent = (u.total_tokens ?? 0).toLocaleString();
+          document.getElementById("u-total-cost").textContent = `$${Number(u.total_cost_usd || 0).toFixed(4)}`;
+          document.getElementById("u-cache-savings").textContent = `$${Number(u.cache_savings_usd || 0).toFixed(4)}`;
+        } else {
+          usageStrip.style.display = "none";
+        }
+      }
+
       // Summary text
       summaryText.textContent = data.summary || "No exceptions recorded.";
 
@@ -609,6 +625,78 @@ document.addEventListener("DOMContentLoaded", () => {
       navigator.clipboard.writeText(text).then(() => {
         showToast("Extracted text copied to clipboard!");
       });
+    });
+  }
+
+  // --------------------------------------------------------------------------
+  // Usage & Cost History Modal
+  // --------------------------------------------------------------------------
+  const usageModal = document.getElementById("usage-modal");
+  const usageModalClose = document.getElementById("usage-modal-close");
+  const usageModalSub = document.getElementById("usage-modal-sub");
+  const usageModalTotals = document.getElementById("usage-modal-totals");
+  const usageHistoryBody = document.getElementById("usage-history-body");
+  const btnUsageHistory = document.getElementById("btn-usage-history");
+  const btnOpenUsageFromRun = document.getElementById("btn-open-usage-from-run");
+  const btnRefreshUsage = document.getElementById("btn-refresh-usage");
+
+  function escHtml(val) {
+    return String(val ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+
+  async function loadUsageHistory() {
+    if (!usageHistoryBody) return;
+    usageHistoryBody.innerHTML = `<tr><td colspan="8" style="text-align: center; color: var(--text-muted);">Loading usage history...</td></tr>`;
+    try {
+      const res = await fetch("/api/usage/runs?limit=100");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      const t = data.totals || {};
+      const runs = data.runs || [];
+      const rates = t.active_rates_per_m || {};
+      if (usageModalSub) {
+        usageModalSub.textContent = `Model: ${t.active_model || "claude-opus-5-5"} ($${rates.input ?? 5}/$${rates.output ?? 25} per 1M in/out) · Single Master Report`;
+      }
+      if (usageModalTotals) {
+        usageModalTotals.textContent = `Runs: ${t.total_runs || 0} | API Calls: ${(t.total_api_calls || 0).toLocaleString()} | Tokens: ${(t.total_tokens || 0).toLocaleString()} | Grand Total: $${Number(t.total_cost_usd || 0).toFixed(4)} (Saved: $${Number(t.cache_savings_usd || 0).toFixed(4)})`;
+      }
+      if (!runs.length) {
+        usageHistoryBody.innerHTML = `<tr><td colspan="8" style="text-align: center; color: var(--text-muted);">No prospect runs recorded yet.</td></tr>`;
+        return;
+      }
+      usageHistoryBody.innerHTML = runs.map(r => {
+        const dtStr = (r.started_at || "").replace("T", " ").replace("Z", "").slice(0, 19);
+        return `
+          <tr>
+            <td style="font-family: var(--font-mono); font-size: 0.78rem;">${escHtml(dtStr)}</td>
+            <td style="font-weight: 500;">${escHtml(r.prospect_name || r.case_id || "Unknown")}</td>
+            <td style="font-family: var(--font-mono);">${Number(r.total_api_calls || 0).toLocaleString()}</td>
+            <td style="font-family: var(--font-mono);">${Number(r.total_local_cache_hits || 0).toLocaleString()}</td>
+            <td style="font-family: var(--font-mono);">${Number(r.total_tokens || 0).toLocaleString()}</td>
+            <td style="font-family: var(--font-mono); color: var(--emerald); font-weight: 600;">$${Number(r.total_cost_usd || 0).toFixed(4)}</td>
+            <td style="font-family: var(--font-mono); color: var(--cyan);">$${Number(r.cache_savings_usd || 0).toFixed(4)}</td>
+            <td style="font-size: 0.78rem;">${escHtml(r.status || "")}</td>
+          </tr>
+        `;
+      }).join("");
+    } catch (err) {
+      usageHistoryBody.innerHTML = `<tr><td colspan="8" style="text-align: center; color: var(--rose, #f43f5e);">Failed to load usage history: ${escHtml(err.message)}</td></tr>`;
+    }
+  }
+
+  function openUsageModal() {
+    if (!usageModal) return;
+    usageModal.style.display = "flex";
+    loadUsageHistory();
+  }
+
+  if (btnUsageHistory) btnUsageHistory.addEventListener("click", openUsageModal);
+  if (btnOpenUsageFromRun) btnOpenUsageFromRun.addEventListener("click", openUsageModal);
+  if (btnRefreshUsage) btnRefreshUsage.addEventListener("click", loadUsageHistory);
+  if (usageModalClose) usageModalClose.addEventListener("click", () => { usageModal.style.display = "none"; });
+  if (usageModal) {
+    usageModal.addEventListener("click", (e) => {
+      if (e.target === usageModal) usageModal.style.display = "none";
     });
   }
 
