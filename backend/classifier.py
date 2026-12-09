@@ -124,8 +124,9 @@ FIELD_ALIASES: dict[str, list[str]] = {
                           "eligibilitygroup", "benefiteligroup", "medicaleligibilitygroup",
                           "medical1eligibilitygroup", "medicaleligibilityclass", "class", "benefitclass"],
     "worker_category": ["workercategory", "employeecategory", "employmentcategory", "employeetype",
-                        "employeestatuscategory", "workerstatus", "workertype", "ftpt", "fulltimeparttime",
-                        "fulltimeorparttime", "fulltimeparttimedependentorcobra",
+                        "employeetypes", "employeetypesfullorparttime", "employeetypefullorparttime",
+                        "fullorparttime", "employeestatuscategory", "workerstatus", "workertype", "ftpt",
+                        "fulltimeparttime", "fulltimeorparttime", "fulltimeparttimedependentorcobra",
                         "ftorpt", "ftorptstatus", "employeeclassification", "classification"],
     "position_status": ["positionstatus", "employmentstatus", "positionstate"],
     "waive_reason": ["medicalwaivereason", "waivereason", "waiverreason", "medicalwaiver",
@@ -610,6 +611,12 @@ def is_sbc_document(doc: RawDoc) -> bool:
     """
     name = getattr(doc, "name", "") or ""
     if re.search(r"(group[_\-\s]*identification[_\-\s]*key|option[_\-\s]*key|plan[_\-\s]*key|(?:^|[_\-\s\.])sbc(?:$|[_\-\s\.])|summary[_\-\s]*of[_\-\s]*benefits)", name, re.I):
+        return True
+    if (
+        re.search(r"(?:^|[^a-z0-9])summary(?:$|[^a-z0-9])", name, re.I)
+        and re.search(r"(?:^|[^a-z0-9])(platinum|gold|silver|bronze|ppo|hmo|epo|pos|hdhp|hsa|benefit|plan|medical|coverage)(?:$|[^a-z0-9])", name, re.I)
+        and not re.search(r"(?:^|[^a-z0-9])(invoice|bill|billing|renewal|census|claims?|quote|proposal|ghq|rfp)(?:$|[^a-z0-9])", name, re.I)
+    ):
         return True
     raw_txt = getattr(doc, "text", "") or ""
     if not raw_txt:

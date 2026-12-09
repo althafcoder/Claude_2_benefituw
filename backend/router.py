@@ -219,14 +219,29 @@ def extract_prospect_state(prospect: Prospect, docs: list[RawDoc] | None = None)
                 lines = text_sample.splitlines()
                 for line in lines:
                     low = line.lower()
-                    if any(k in low for k in ["company address", "business address", "hq address", "physical address", "headquarters", "location address", "locations:"]):
-                        st = normalize_state(line, allow_unqualified_full_name=False)
+                    if any(k in low for k in [
+                        "company address", "business address", "hq address", "physical address",
+                        "headquarters", "location address", "locations:",
+                        "city, state", "city/state", "city state",
+                    ]):
+                        rhs = line.split(":", 1)[-1] if ":" in line else line
+                        st = normalize_state(rhs, allow_unqualified_full_name=False) or normalize_state(line, allow_unqualified_full_name=False)
                         if st:
                             _record(st, f"{d.name} company address line")
                     elif "state:" in low or "state :" in low or "st:" in low:
                         st = normalize_state(line.split(":")[-1], allow_unqualified_full_name=True)
                         if st:
                             _record(st, f"{d.name} State field")
+
+    # 2b. Check census workbook header blocks for explicit headquarters address before falling back to carrier bills
+    if not detected_states and docs:
+        for d in docs:
+            if getattr(d, "role", "") == "census":
+                for line in (d.text or "")[:3000].splitlines():
+                    if "headquarters" in line.lower() or "hq address" in line.lower():
+                        st = normalize_state(line, allow_unqualified_full_name=False)
+                        if st:
+                            _record(st, f"{d.name} headquarters line")
 
     # 3. Check invoice / renewal headers for prospect company billing/business address per Section 4.1
     if not detected_states and docs:

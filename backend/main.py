@@ -569,20 +569,28 @@ def _run_pipeline_impl(
         inv_docs = [parse_invoice(d, all_docs=docs) for d in roles["invoice"]]
 
     if roster_inv_docs:
-        existing_keys = {
-            (str(r.first or "").strip().lower(), str(r.last or "").strip().lower())
-            for inv_d in inv_docs for r in (inv_d.records or [])
-            if r.first and r.last
-        }
+        def _alpha_name_keys(rec) -> set[str]:
+            f = re.sub(r"[^a-z]", "", str(getattr(rec, "first", "") or "").lower())
+            l = re.sub(r"[^a-z]", "", str(getattr(rec, "last", "") or "").lower())
+            rn = re.sub(r"[^a-z]", "", str(getattr(rec, "raw_name", "") or "").lower())
+            ks = set()
+            if f and l:
+                ks.add(f + l)
+                ks.add(l + f)
+            if rn and len(rn) >= 4:
+                ks.add(rn)
+            return ks
+
+        existing_alpha: set[str] = set()
+        for inv_d in inv_docs:
+            for r in (inv_d.records or []):
+                existing_alpha |= _alpha_name_keys(r)
         added_rosters = 0
         for rd_inv in roster_inv_docs:
-            r_keys = {
-                (str(r.first or "").strip().lower(), str(r.last or "").strip().lower())
-                for r in (rd_inv.records or []) if r.first and r.last
-            }
-            if r_keys and existing_keys:
-                overlap = len(r_keys & existing_keys) / max(1, len(r_keys))
-                if overlap >= 0.5:
+            rd_recs = rd_inv.records or []
+            if rd_recs and existing_alpha:
+                matched_cnt = sum(1 for r in rd_recs if _alpha_name_keys(r) & existing_alpha)
+                if matched_cnt / max(1, len(rd_recs)) >= 0.5:
                     continue
             inv_docs.append(rd_inv)
             added_rosters += 1

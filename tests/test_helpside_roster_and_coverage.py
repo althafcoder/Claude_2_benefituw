@@ -170,7 +170,7 @@ def test_stacked_ghq_table_extracts_address_and_phone_without_label_leak():
 
 
 def test_zero_indexed_example_row_above_seq_1_is_filtered():
-    from census_builder import build_census
+    from census_builder import build_census, refine_non_enrolled_statuses
 
     rows = [
         ["", "Relationship", "First Name", "Last Name", "Gender", "DOB", "Home Zip Code", "Medical Coverage Type", "Current Medical Plan"],
@@ -230,7 +230,7 @@ def test_carrier_enrollment_detail_roster_isolates_medical_and_builds_invoice_do
 
 
 def test_prose_banners_totals_footer_superseded_draft_and_no_fabricated_ne():
-    from census_builder import build_census, refine_non_enrolled_statuses
+    from census_builder import build_census, refine_non_enrolled_statuses, refine_non_enrolled_statuses
 
     hdr = ["#", "Last Name", "First Name", "Relationship", "Gender", "DOB", "ZIP", "Medical Coverage"]
     draft_rows = [
@@ -276,5 +276,132 @@ def test_prose_banners_totals_footer_superseded_draft_and_no_fabricated_ne():
     assert by_name["Anna Maria Ficken"].coverage == "EE"
     # Trailing notes preserved in census_notes, not as employees
     assert any("Active W-2 employees: 30" in n for n in census.census_notes)
+
+
+def test_detail_bill_multi_entity_hq_routing_pt30_and_inferred_dependents():
+    """Verify generic fixes for:
+    1. Masked-SSN carrier Detail Bill parsing (skipping DENTAL-G, preserving distinct single-initial surnames),
+    2. Multi-entity same-month invoice selection (12/01-12/31 vs 12/01-01/01),
+    3. GHQ 'City, State and Zip Code:City, TX 75201' routing,
+    4. PT30 / P-Part Time exclusion, mis-tagged adult EE promotion, cross-file child linking,
+       and unbilled/SINGLE-tier dependent handling + apostrophe-stripped abbreviated matching,
+    5. Carrier plan-summary PDF classification.
+    """
+    from datetime import date
+    import pandas as pd
+    from census_builder import build_census, refine_non_enrolled_statuses
+    from classifier import classify
+    from comparator import run_comparison
+    from invoice_parser import combine_records, parse_invoice, select_invoices
+    from models import Findings, InvoiceDoc, InvoiceRecord, Prospect
+    from readers import RawDoc, RawTable
+    from router import extract_prospect_state
+
+    # 1. Masked-SSN Detail Bill with medical groups + non-medical DENTAL-G + two Lopez initials
+    detail_bill_txt = (
+        "BILLING PERIOD COVERED\n"
+        "03/01/26 03/01/27 12/01/26 01/01/27\n"
+        "DATE PREPARED GROUP NUMBER\n"
+        "11/16/26 01-9999K\n"
+        "SOCIAL SECURITY EMPLOYEE IDENTIFICATION EMPLOYEE NAME S CONTRACT TYPE OMNIA PRESCRIPTION PAY LOCATION TOTAL\n"
+        "XXX-XX-1111 3HZN00000001 OCONNOR,E.C. F P&C $1,500.00 $0.00 $1,500.00\n"
+        "XXX-XX-2222 3HZN00000002 LOPEZ,A. F SINGLE $900.00 $0.00 $900.00\n"
+        "XXX-XX-3333 3HZN00000003 LOPEZ,G. F SINGLE $950.00 $0.00 $950.00\n"
+        "XXX-XX-4444 3HZN00000004 HILL,M.K. F FAMILY $2,300.00 $0.00 $2,300.00\n"
+        "DATE PREPARED GROUP NUMBER\n"
+        "11/16/26 02-9999K\n"
+        "SOCIAL SECURITY EMPLOYEE IDENTIFICATION EMPLOYEE NAME S CONTRACT TYPE DENTAL-G PAY LOCATION TOTAL\n"
+        "XXX-XX-1111 3HZN00000001 OCONNOR,E.C. F P&C $27.68 $27.68\n"
+    )
+    ren_hint = RawDoc(
+        path=Path("Alpha_Gold_Renewal_09999K001.pdf"),
+        ext=".pdf",
+        text="Rate Notification – OMNIA Gold (G1234)\nGroup #: 09999K001\n",
+    )
+    inv_doc_a = parse_invoice(
+        RawDoc(path=Path("Alpha_DetailedBill.pdf"), ext=".pdf", text=detail_bill_txt),
+        all_docs=[ren_hint],
+    )
+    assert len(inv_doc_a.records) == 4  # DENTAL-G skipped
+    assert all(r.plan == "OMNIA GOLD" for r in inv_doc_a.records)
+
+    # 2. Multi-entity selection: inclusive-exclusive 12/01-01/01 alongside 12/01-12/31 (0% overlap)
+    inv_doc_b = InvoiceDoc(
+        path="Beta_UHC_Invoice.pdf",
+        records=[InvoiceRecord(first="Kolin", last="Park", raw_name="Park, Kolin", tier="FAM", plan="PPO 26", premium=3100.0)],
+        period_start=date(2026, 12, 1),
+        period_end=date(2026, 12, 31),
+        entity="default",
+    )
+    inv_doc_a.entity = "default"
+    inv_doc_a.period_start = date(2026, 12, 1)
+    inv_doc_a.period_end = date(2027, 1, 1)
+    selected, _, _ = select_invoices([inv_doc_a, inv_doc_b])
+    assert len(selected) == 2
+    combined = combine_records(selected)
+    assert len(combined) == 5  # Both LOPEZ,A. and LOPEZ,G. preserved!
+
+    # 3. GHQ 'City, State and Zip Code:Dallas, TX 75201' wins over NJ/CA carrier billing addresses
+    ghq_doc = RawDoc(
+        path=Path("Alpha_GHQ.pdf"), ext=".pdf",
+        text="Company Legal Name: Alpha Health LLC\nStreet Address: 100 Main St\nCity, State and Zip Code:Dallas, TX 75201\n",
+    )
+    ghq_doc.role = "ghq"
+    nj_bill = RawDoc(path=Path("NJ_Bill.pdf"), ext=".pdf", text="100 Broad Ave\nNewark, NJ 07102\n")
+    nj_bill.role = "invoice"
+    st_code, conflict, _ = extract_prospect_state(Prospect(), [ghq_doc, nj_bill])
+    assert st_code == "TX" and not conflict
+
+    # 4. PT30 / P-Part Time exclusion, mis-tagged adult EE promotion, cross-file child linking,
+    #    and no-coverage-column invoice comparison (apostrophe O'Connor <-> OCONNOR,E.C., SINGLE dep exclusion)
+    rows_a = [
+        ["First Name", "Last Name", "Sex", "Date of Birth", "Home Zip Code", "Job Title", "Salary", "Employee Types - Full or Part Time", "Enrollee Type"],
+        ["Erin", "O'Connor", "Female", "02/16/1986", "07032", "Coordinator", 55000, "F-Full Time", "Employee"],
+        ["Kate", "Park", "Female", "09/22/2021", "92677", "Chief Strategy Officer", 60000, None, "Child of Employee"],
+        ["Alice", "Lopez", "Female", "12/25/1996", "08753", "Specialist", 48000, "F-Full Time", "Employee"],
+        ["Gina", "Lopez", "Female", "12/12/1994", "07002", "Nurse", 120000, "F-Full Time", "Employee"],
+        ["Spouse", "Lopez", "Male", "01/01/1993", "07002", None, None, None, "Spouse of Employee"],
+        ["Maya", "Hill", "Female", "06/28/1999", "08758", "RN", 95000, "F-Full Time", "Employee"],
+        ["Mark", "Hill", "Male", "04/18/1998", "08758", None, None, None, "Spouse of Employee"],
+        ["Josh", "Stone", "Male", "06/27/1989", "08527", "Physician", 500000, None, "Spouse of Employee"],
+        ["Zoe", "Temp", "Female", "06/20/2002", "07017", "Lab", 45000, "P-Part Time", "Employee"],
+        ["Clara", "Hourly", "Female", "03/14/1980", "08724", "RN", 80000, "PT30-Part-Time Hourly 30", "Employee"],
+    ]
+    rows_b = [
+        ["First Name", "Last Name", "Sex", "Date of Birth", "Home Zip Code", "Job Title", "Salary", "Employee Types - Full or Part Time", "Enrollee Type"],
+        ["Kolin", "Park", "Male", "08/21/1984", "92677", "Chief Strategy Officer", 160000, "F-Full Time", "Employee"],
+        ["Nik", "Park", "Male", "04/05/2017", "92677", None, None, None, "Child of Employee"],
+    ]
+    c_doc_a = RawDoc(path=Path("Alpha_Census.xlsx"), ext=".xlsx", text="", tables=[RawTable(name="Census", df=pd.DataFrame(rows_a))])
+    c_doc_b = RawDoc(path=Path("Beta_Census.xlsx"), ext=".xlsx", text="", tables=[RawTable(name="Census", df=pd.DataFrame(rows_b))])
+    census, meta = build_census([c_doc_a, c_doc_b])
+    refine_non_enrolled_statuses(census)
+    active_emps = [e for e in census.employees if getattr(e, "disposition", "") != "EXCLUDE_PART_TIME"]
+    emp_names = sorted(e.display for e in active_emps)
+    assert emp_names == ["Alice Lopez", "Erin O'Connor", "Gina Lopez", "Josh Stone", "Kolin Park", "Maya Hill"]
+    assert sorted(e.display for e in census.excluded_employees) == ["Clara Hourly", "Zoe Temp"]
+    # Kate Park (age 5, ZIP 92677 on Alpha census) linked cross-file to Kolin Park
+    kolin = next(e for e in census.employees if e.display == "Kolin Park")
+    assert sorted(d.display for d in kolin.dependents) == ["Kate Park", "Nik Park"]
+
+    F = Findings()
+    results = run_comparison(census, combined, renewal=None, have_invoice=True, meta=meta, F=F)
+    by_emp = {e.display: e for e in census.employees}
+    # Erin O'Connor matched OCONNOR,E.C. (P&C -> EC) and flagged Tier Does Not Match Dependent Structure (0 children)
+    assert by_emp["Erin O'Connor"].coverage == "EC"
+    assert results[id(by_emp["Erin O'Connor"])].inv_name == "OCONNOR,E.C."
+    assert any("Tier Does Not Match Dependent Structure" in n[0] for n in results[id(by_emp["Erin O'Connor"])].notes)
+    # Maya Hill matched HILL,M.K. (FAMILY -> FAM) with spouse only -> Tier Does Not Match Dependent Structure
+    assert by_emp["Maya Hill"].coverage == "FAM"
+    assert any("Tier Does Not Match Dependent Structure" in n[0] for n in results[id(by_emp["Maya Hill"])].notes)
+    # Gina Lopez matched LOPEZ,G. (SINGLE -> EE) -> spouse excluded from active covered rows
+    assert by_emp["Gina Lopez"].coverage == "EE"
+    assert by_emp["Gina Lopez"].dependents == []
+    # Josh Stone promoted to EE, unbilled -> Coverage Not Determined (blank coverage)
+    assert by_emp["Josh Stone"].coverage == ""
+
+    # 5. Carrier Plan Summary PDF classified deterministically as plan_design
+    assert classify(RawDoc(path=Path("Alpha_Omnia_Gold_Summary(1).PDF"), ext=".pdf", text="(cid:0)(cid:1)")) == "plan_design"
+
 
 

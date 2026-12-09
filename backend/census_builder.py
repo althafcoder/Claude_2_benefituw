@@ -505,7 +505,7 @@ def _eligibility_vals(r: _Row) -> dict:
     st_val = clean(r.g("status") or "")
     if st_val:
         st_low = st_val.lower()
-        if st_low in ("pt", "part time", "part-time", "parttime") or re.search(r"\b(part[\s\-]?time|pt)\b", st_low):
+        if st_low in ("pt", "part time", "part-time", "parttime") or re.search(r"(?:^|[\s\-_/])(part[\s\-]?time|pt\d*)\b", st_low):
             out["worker_category"] = "PT"
         elif st_low in ("ft", "full time", "full-time", "fulltime") or re.search(r"\b(full[\s\-]?time|ft)\b", st_low):
             if "worker_category" not in out:
@@ -1155,6 +1155,37 @@ def _parse_table(
         if rel_from_job in ("SP", "CH", "DP"):
             rel = rel_from_job
 
+        # Mis-tagged Employee Guard: if the relationship column accidentally tags a row as Spouse/Child/DP
+        # (e.g. 'Spouse of Employee'), but the row carries explicit adult employee employment attributes
+        # (non-relationship Job Title + Salary/HireDate/WorkerCategory) and does NOT match the preceding
+        # employee's household (different surname & different ZIP, or preceding employee already has a spouse),
+        # promote the row to Employee (EE) with a clarification note so it is neither dropped nor attached
+        # as a duplicate spouse to an unrelated employee.
+        _promoted_from_dep_tag = ""
+        if rel in ("SP", "CH", "DP") and job_val and not rel_from_job:
+            _sal_val = to_money(r.g("salary")) if "salary" in cols else None
+            _has_emp_attrs = bool(
+                (_sal_val is not None and _sal_val > 0)
+                or ("hire_date" in cols and parse_date(r.g("hire_date")))
+                or ("worker_category" in cols and clean(r.g("worker_category")))
+            )
+            _cand_dob = parse_date(r.g("dob")) if "dob" in cols else None
+            _is_minor = bool(
+                _cand_dob and ((_dt.date.today().year - _cand_dob.year) < 18)
+            )
+            if _has_emp_attrs and not _is_minor:
+                _row_zip5 = (std_zip(r.g("zip")) or "")[:5] if "zip" in cols else ""
+                _row_ln_a = re.sub(r"[^a-z]", "", last.lower())
+                _prev_zip5 = (last_emp.zip or "")[:5] if last_emp else ""
+                _prev_ln_a = re.sub(r"[^a-z]", "", (last_emp.last or "").lower()) if last_emp else ""
+                _same_hh_prev = bool(
+                    last_emp
+                    and ((_row_ln_a and _row_ln_a == _prev_ln_a) or (_row_zip5 and _row_zip5 == _prev_zip5))
+                )
+                if not _same_hh_prev:
+                    _promoted_from_dep_tag = rel_raw or rel
+                    rel = "EE"
+
         if "relationship" not in cols and rel not in ("SP", "CH", "DP"):
             cov_val = clean(r.g("coverage")) if "coverage" in cols else ""
             is_emp_dep_col = any("dependent" in lab.lower() for lab in hdr.labels[:3])
@@ -1273,6 +1304,11 @@ def _parse_table(
                 values["coverage"] = _rel_cov_typo
             p.note(
                 f"Source Relationship column held coverage code '{rel_raw}'; treated as Employee (EE) - please confirm.",
+                red=False,
+            )
+        if _promoted_from_dep_tag:
+            p.note(
+                f"Census Enrollee Type = '{_promoted_from_dep_tag}', but row carries employee Job Title/Salary - treated as Employee (EE); please confirm.",
                 red=False,
             )
         p.record_id = _next_record_id(st)
@@ -1728,7 +1764,7 @@ def refine_non_enrolled_statuses(census: Census, reference_date=None,
         worker_info = f"{e.worker_category} {e.eligibility_class} {e.job_title} {e.position_status} {e.salary}".lower()
         m_hrs = re.search(r"(\d+(?:\.\d+)?)\s*(?:hrs?|hours?|hours?/week|hrs?/wk)", worker_info)
         is_pt = bool(
-            re.search(r"\b(part[\s\-]?time|pt|1099|independent\s+contractor)\b", worker_info)
+            re.search(r"(?:^|[\s\-_/])(part[\s\-]?time|pt\d*|1099|independent\s+contractor)\b", worker_info)
             or (e.worker_category and e.worker_category.upper() in ("PT", "1099"))
             or (m_hrs and float(m_hrs.group(1)) < 30.0)
         )
@@ -2173,7 +2209,26 @@ def _link_dependents(st: _State, effective_date=None) -> None:
         # Stacked-roster positional evidence (dependent rows directly beneath their employee) outranks
         # surname/address heuristics when the positional employee's tier admits dependents. Otherwise a
         # same-surname household member (e.g. a waived spouse also listed as an employee) steals the family.
+        # Exception: if the positional employee has BOTH a conflicting surname AND a conflicting 5-digit ZIP,
+        # and an exact same-surname + same-5-digit-ZIP employee exists (e.g. cross-entity dependent placed
+        # on the other entity's census file), defer to the exact surname+ZIP household pass below.
+        _pos_zip_surname_conflict = False
+        if emp is None and ref.positional is not None and not (ref.sub_id or ref.emp_key) and p.last and p.zip:
+            _d_last_a = re.sub(r"[^a-z0-9]", "", p.last.lower())
+            _p_zip5 = p.zip[:5]
+            _pos_last_a = re.sub(r"[^a-z0-9]", "", (ref.positional.last or "").lower())
+            _pos_zip5 = (ref.positional.zip or "")[:5]
+            if _d_last_a and _p_zip5 and _pos_last_a != _d_last_a and _pos_zip5 and _pos_zip5 != _p_zip5:
+                _has_exact_hh_emp = any(
+                    not str(getattr(c, "disposition", "") or "").startswith("EXCLUDE_")
+                    and re.sub(r"[^a-z0-9]", "", (c.last or "").lower()) == _d_last_a
+                    and (c.zip or "")[:5] == _p_zip5
+                    for c in st.employees
+                )
+                if _has_exact_hh_emp:
+                    _pos_zip_surname_conflict = True
         if (emp is None and ref.positional is not None and not (ref.sub_id or ref.emp_key)
+                and not _pos_zip_surname_conflict
                 and _positional_owner_plausible(p, ref.positional)):
             emp = ref.positional
 

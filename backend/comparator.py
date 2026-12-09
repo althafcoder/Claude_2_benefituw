@@ -221,6 +221,62 @@ def match_employees(emps: list[Person], invs: list[InvoiceRecord]) -> dict[int, 
                 used.add(j)
                 break
 
+    # pass 2e - abbreviated carrier initial names (e.g. 'SMITH,A.P.' <-> 'Alice Smith',
+    # 'OCONNOR,E.C.' <-> 'Erin O'Connor', 'HILL,M.K.' <-> 'Maya Hill', 'DOE,J.' <-> 'Jane Doe').
+    # Strips punctuation/apostrophes from surnames and requires unique first-initial (+ gender when present) match.
+    def _abbreviated_inv_parts(inv: InvoiceRecord) -> tuple[str, str]:
+        raw = clean(inv.raw_name)
+        if "," in raw:
+            lp, _, fp = raw.partition(",")
+            l_alpha = re.sub(r"[^a-z]", "", lp.lower())
+            f_clean = re.sub(r"[^a-z\.\s]", "", fp.lower()).strip()
+            # Abbreviated if first part is initial(s) like 'A', 'A.', 'A.P.', 'E.C.'
+            f_letters = re.sub(r"[^a-z]", "", f_clean)
+            if l_alpha and f_letters and (len(f_letters) <= 2 or "." in f_clean):
+                return l_alpha, f_letters[0]
+        # Also handle already-split single-initial records (first='J.' or 'A.P.')
+        l_alpha = re.sub(r"[^a-z]", "", clean(inv.last).lower())
+        f_raw = clean(inv.first)
+        f_letters = re.sub(r"[^a-z]", "", f_raw.lower())
+        if l_alpha and f_letters and (len(f_letters) == 1 or (len(f_letters) <= 2 and "." in f_raw)):
+            return l_alpha, f_letters[0]
+        return "", ""
+
+    _inv_abbr = [_abbreviated_inv_parts(inv) for inv in invs]
+    for i, e in enumerate(emps):
+        if i in res or not e.first or not e.last:
+            continue
+        el_alpha = re.sub(r"[^a-z]", "", clean(e.last).lower())
+        ef_alpha = re.sub(r"[^a-z]", "", clean(e.first).lower())
+        if not el_alpha or not ef_alpha:
+            continue
+        ef_init = ef_alpha[0]
+        eg = (e.gender or "").strip().upper()[:1]
+        cands = []
+        for j, (il_alpha, if_init) in enumerate(_inv_abbr):
+            if j in used or not il_alpha or not if_init:
+                continue
+            if il_alpha != el_alpha or if_init != ef_init:
+                continue
+            ig = (invs[j].gender or "").strip().upper()[:1]
+            if eg and ig and eg != ig:
+                continue
+            cands.append(j)
+        if len(cands) == 1:
+            j_hit = cands[0]
+            # Confirm no other unmatched census employee shares the same surname + first initial (+ gender)
+            ig_hit = (invs[j_hit].gender or "").strip().upper()[:1]
+            competing = [
+                k for k, ek in enumerate(emps)
+                if k != i and k not in res and ek.first and ek.last
+                and re.sub(r"[^a-z]", "", clean(ek.last).lower()) == el_alpha
+                and re.sub(r"[^a-z]", "", clean(ek.first).lower())[:1] == ef_init
+                and not (ig_hit and (ek.gender or "").strip().upper()[:1] and (ek.gender or "").strip().upper()[:1] != ig_hit)
+            ]
+            if not competing:
+                res[i] = (j_hit, 1.0)
+                used.add(j_hit)
+
     # pass 3 - fuzzy (typos, middle names); greedy best-first
     pairs = []
     for i, e in enumerate(emps):
@@ -418,13 +474,17 @@ def run_comparison(census: Census, invs: list[InvoiceRecord], renewal: Optional[
                     (bool(getattr(e, "middle_name", "")) and clean(e.middle_name).lower() == clean(inv.first).lower())
                 )
                 ln_match = clean(e.last).lower() == clean(inv.last).lower()
-                tier_match = std_coverage(e.coverage) == std_coverage(inv.tier)
+                tier_match = (meta.get("has_coverage_column", True) is not False) and (std_coverage(e.coverage) == std_coverage(inv.tier))
                 plan_match = bool(e.plan and inv.plan and clean(e.plan).lower() == clean(inv.plan).lower())
+                # Never fall back to surname-only match when invoice carries a conflicting explicit first initial
+                _inv_f_alpha = re.sub(r"[^a-z]", "", clean(inv.first).lower())
+                _emp_f_alpha = re.sub(r"[^a-z]", "", clean(e.first).lower())
+                _first_init_conflict = bool(_inv_f_alpha and _emp_f_alpha and _inv_f_alpha[0] != _emp_f_alpha[0])
                 if fn_match and tier_match:
                     matches[i] = (j, 0.62)
                     matched_inv.add(j)
                     break
-                elif (pref_match or ln_match) and (tier_match or plan_match):
+                elif (pref_match or (ln_match and not _first_init_conflict)) and (tier_match or plan_match):
                     matches[i] = (j, 0.95 if pref_match and ln_match else 0.70)
                     matched_inv.add(j)
                     break
@@ -459,9 +519,15 @@ def run_comparison(census: Census, invs: list[InvoiceRecord], renewal: Optional[
         who = e.display
         red_issue = False
         issues: list[str] = []
+        _inferred_no_cov_col = bool(
+            have_invoice
+            and meta.get("has_coverage_column", True) is False
+            and not clean(getattr(e, "cov_raw", ""))
+            and not clean(getattr(e, "plan", ""))
+        )
 
-        # ---- tier vs dependent structure (only when dependents were supplied at all)
-        if cov in ACTIVE_TIERS and meta.get("saw_dependent_source"):
+        # ---- tier vs dependent structure (only when dependents were supplied at all and coverage wasn't solely inferred)
+        if cov in ACTIVE_TIERS and meta.get("saw_dependent_source") and not _inferred_no_cov_col:
             roles = [d.role for d in e.dependents]
             bad = ((cov == "EE" and roles) or (cov == "ES" and (not ({"SP", "DP"} & set(roles)) or "CH" in roles)) or
                    (cov == "EC" and ("CH" not in roles or ({"SP", "DP"} & set(roles)))) or (cov in ("FAM", "EF") and not roles))
@@ -533,7 +599,7 @@ def run_comparison(census: Census, invs: list[InvoiceRecord], renewal: Optional[
                     _cov_raw_low in ("yes", "y", "enrolled", "active", "participating")
                     or _cov_raw_low.startswith("yes ")
                 )
-                if eff_inv_tier in ACTIVE_TIERS and (not cov or _is_boolean_yes_cov):
+                if eff_inv_tier in ACTIVE_TIERS and (not cov or _is_boolean_yes_cov or _inferred_no_cov_col):
                     e.coverage = eff_inv_tier
                     cov = eff_inv_tier
                     if getattr(e, "disposition", "") == "UNRESOLVED":
@@ -541,6 +607,40 @@ def run_comparison(census: Census, invs: list[InvoiceRecord], renewal: Optional[
                     # Remove any provisional invalid-code note now that active coverage is confirmed
                     if e.notes:
                         e.notes = [(t, c) for (t, c) in e.notes if not str(t).startswith("Invalid Coverage Code:")]
+                    # Sync adopted invoice coverage/plan to active dependents and enforce §17 dependent structure
+                    if _inferred_no_cov_col:
+                        if eff_inv_tier == "EE" and e.dependents:
+                            dep_names = ", ".join(d.display for d in e.dependents)
+                            for _dep in list(e.dependents):
+                                _dep.disposition = "EXCLUDE_NON_MEDICAL"
+                                _dep.eligibility_status = "EXCLUDED_NON_MEDICAL"
+                                if _dep not in census.excluded_dependents:
+                                    census.excluded_dependents.append(_dep)
+                                if _dep in census.people:
+                                    census.people.remove(_dep)
+                            e.dependents.clear()
+                            rr.notes.append((f"Dependent(s) ({dep_names}) listed on census; billed Employee Only (SINGLE/EE) - dependents not included.", True))
+                            exc("Dependent Relationship or Demographic Mismatch", who,
+                                f"{dep_names} on census; billed SINGLE/EE - dependents not included")
+                        else:
+                            for _dep in e.dependents:
+                                _dep.coverage = eff_inv_tier
+                                if e.plan:
+                                    _dep.plan = e.plan
+                            if meta.get("saw_dependent_source"):
+                                _roles_inf = [d.role for d in e.dependents]
+                                _bad_inf = (
+                                    (eff_inv_tier == "ES" and (not ({"SP", "DP"} & set(_roles_inf)) or "CH" in _roles_inf))
+                                    or (eff_inv_tier == "EC" and ("CH" not in _roles_inf or ({"SP", "DP"} & set(_roles_inf))))
+                                    or (eff_inv_tier in ("FAM", "EF") and (not _roles_inf or "CH" not in _roles_inf))
+                                )
+                                if _bad_inf:
+                                    rr.notes.append(("Tier Does Not Match Dependent Structure", True))
+                                    cnt["coverage_mismatch"] += 1
+                                    exc("Tier Does Not Match Dependent Structure", who,
+                                        f"Billed {eff_inv_tier}; census lists {len(_roles_inf)} dependent(s) ({'/'.join(_roles_inf) or 'none'})")
+                                    issues.append("Tier Does Not Match Dependent Structure")
+                                    red_issue = True
                 # Section 19: when the BER/invoice reports $0 / missing total premium (e.g. EE-only
                 # contribution column on Insperity BER) and a MAR / current-rate schedule provides
                 # the authoritative Current Monthly Allocation rate, populate Invoice Premium from it.
@@ -636,6 +736,25 @@ def run_comparison(census: Census, invs: list[InvoiceRecord], renewal: Optional[
 
         # ================= employee NOT on medical invoice
         elif have_invoice:
+            if _inferred_no_cov_col and cov in ACTIVE_TIERS:
+                # Section 9 & 21: census had no coverage/plan column and employee is NOT on any medical invoice
+                # -> do not fabricate enrollment or apply Most Used Plan; leave Coverage Not Determined and
+                # withhold unconfirmed dependents pending election.
+                e.coverage = ""
+                cov = ""
+                e.eligibility_status = "UNRESOLVED"
+                e.disposition = "UNRESOLVED"
+                if e.dependents:
+                    dep_names = ", ".join(d.display for d in e.dependents)
+                    for _dep in list(e.dependents):
+                        _dep.disposition = "EXCLUDE_NON_MEDICAL"
+                        _dep.eligibility_status = "EXCLUDED_NON_MEDICAL"
+                        if _dep not in census.excluded_dependents:
+                            census.excluded_dependents.append(_dep)
+                        if _dep in census.people:
+                            census.people.remove(_dep)
+                    e.dependents.clear()
+                    rr.notes.append((f"Coverage status not provided - Coverage Not Determined; dependent(s) ({dep_names}) listed on census - not included pending election", False))
             if cov in NON_ENROLLED:
                 # Check if employee appears on a combined bill with $0.00 medical + ancillary (Dental/Vision) only
                 nm_match = None

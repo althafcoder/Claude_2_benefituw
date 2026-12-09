@@ -780,7 +780,7 @@ def _records_from_meritain_statement(doc: RawDoc) -> tuple[list[InvoiceRecord], 
     return recs, meta
 
 
-def _records_from_carrier_statement(doc: RawDoc) -> tuple[list[InvoiceRecord], dict[str, Any]]:
+def _records_from_carrier_statement(doc: RawDoc, all_docs: list[RawDoc] | None = None) -> tuple[list[InvoiceRecord], dict[str, Any]]:
     """Extract subscriber identity, normalized plan ID, coverage tier, current monthly premium,
     retroactive adjustments, and service periods using structured statement parsing and decimal arithmetic."""
     text = doc.text or ""
@@ -860,6 +860,156 @@ def _records_from_carrier_statement(doc: RawDoc) -> tuple[list[InvoiceRecord], d
             ))
         if uhc_recs:
             return uhc_recs, {"service_period": cov_period}
+
+        # Check for Carrier Masked-SSN Detail Bill format:
+        # GROUP NUMBER -> <sub_group> (e.g. 00-1234A / 01-1234A / 02-1234A)
+        # Header: EMPLOYEE NAME S CONTRACT TYPE <PLAN_COL> [PRESCRIPTION] PAY LOCATION TOTAL
+        # Rows:   XXX-XX-1234 3HZN00000001 LASTNAME,F.M. F SINGLE $1,330.33 $0.00 $1,330.33
+        if re.search(r"XXX-XX-\d{4}\s+[A-Z0-9]{6,16}\s+[A-Z]", text) and re.search(r"\bCONTRACT\s+TYPE\b", text, re.I):
+            from census_builder import _is_non_medical
+
+            # Build optional group-suffix -> metal-tier enrichment from accompanying renewal/SBC docs
+            # (e.g. single-word invoice column header on group '01-1234A' <-> renewal 'Rate Notification – <Plan> Gold' on '01234A001')
+            _ren_plan_hints: list[tuple[str, str]] = []
+            for _ad in (all_docs or []):
+                _ad_txt = (getattr(_ad, "text", "") or "")[:4000]
+                _ad_name = getattr(_ad, "name", "") or ""
+                if not _ad_txt:
+                    continue
+                _m_grp = re.search(r"Group\s*#?\s*[:#]\s*([A-Z0-9\-]{5,14})", _ad_txt, re.I)
+                _grp_tok = _m_grp.group(1).strip().upper() if _m_grp else ""
+                _m_rn = re.search(r"Rate\s+Notification\s*[–\-:]\s*([^\n\(]{3,80})", _ad_txt, re.I)
+                if _m_rn:
+                    _ren_plan_hints.append((_grp_tok or _ad_name.upper(), clean(_m_rn.group(1))))
+
+            def _enrich_detail_bill_plan(raw_plan: str, grp_no: str) -> str:
+                rp = " ".join(raw_plan.split()).strip().upper()
+                if not rp or len(rp.split()) >= 2:
+                    return rp
+                # Single-word plan column header -> check if matching group renewal adds metal tier
+                g_parts = [p for p in re.split(r"[^A-Z0-9]+", (grp_no or "").upper()) if p]
+                for g_hint, p_hint in _ren_plan_hints:
+                    if g_parts and not all(gp.lstrip("0") in g_hint for gp in g_parts if gp.lstrip("0")):
+                        continue
+                    m_pm = re.search(
+                        rf"\b({re.escape(rp)}\s+(?:PLATINUM|GOLD|SILVER|BRONZE))\b",
+                        p_hint,
+                        re.I,
+                    )
+                    if m_pm:
+                        return m_pm.group(1).upper()
+                return rp
+
+            db_lines = text.splitlines()
+            db_recs: list[InvoiceRecord] = []
+            db_seen: set[tuple[str, str, str]] = set()
+            cur_grp = ""
+            cur_plan = ""
+            cur_non_med = False
+            db_period = ""
+            db_total_med = Decimal("0.00")
+
+            _m_dbp = re.search(
+                r"\b(\d{2}/\d{2}/\d{2,4})\s+(\d{2}/\d{2}/\d{2,4})\s+(\d{2}/\d{2}/\d{2,4})\s+(\d{2}/\d{2}/\d{2,4})\b",
+                text,
+            )
+            if _m_dbp:
+                db_period = f"{_m_dbp.group(3)}-{_m_dbp.group(4)}"
+
+            _db_row_re = re.compile(
+                r"^\s*XXX-XX-\d{4}\s+([A-Z0-9]{6,16})\s+"
+                r"([A-Z][A-Z'\-\. ]+?,\s*[A-Z](?:\.?[A-Z])?\.?)\s+"
+                r"([MF])\s+(SINGLE|2ADULT|2\s*ADULT|P&C|FAMILY|EE|ES|EC|FAM|EF)\s+"
+                r"\$([\d,]+\.\d{2})(?:\s+\$([\d,]+\.\d{2}))?"
+                r"(?:\s+\$([\d,]+\.\d{2}))?"
+            )
+            _db_tier_map = {
+                "SINGLE": "EE",
+                "EE": "EE",
+                "2ADULT": "ES",
+                "2 ADULT": "ES",
+                "ES": "ES",
+                "P&C": "EC",
+                "EC": "EC",
+                "FAMILY": "FAM",
+                "FAM": "FAM",
+                "EF": "FAM",
+            }
+            for idx_l, raw_ln in enumerate(db_lines):
+                # Stop before pdfplumber duplicated table dumps at end of extracted text
+                if re.match(r"^\s*---\s*\[TABLE", raw_ln):
+                    break
+                if re.search(r"\bGROUP\s+NUMBER\b", raw_ln, re.I) and idx_l + 1 < len(db_lines):
+                    nxt_g = db_lines[idx_l + 1].strip()
+                    m_gn = re.search(r"\b(\d{2}-[A-Z0-9]{4,10}|[A-Z0-9]{5,12})\b", nxt_g)
+                    if m_gn:
+                        cur_grp = m_gn.group(1).strip()
+                    continue
+                if re.search(r"\bCONTRACT\s+TYPE\b", raw_ln, re.I):
+                    m_ph = re.search(
+                        r"CONTRACT\s+TYPE\s+(.+?)\s+(?:PRESCRIPTION|PAY\s+LOCATION|TOTAL)\b",
+                        raw_ln,
+                        re.I,
+                    )
+                    hdr_toks = [clean(m_ph.group(1))] if m_ph else []
+                    # Check 1 wrapped continuation line directly below (e.g. 'DIRECT' + 'ACCESS')
+                    if idx_l + 1 < len(db_lines):
+                        nxt_h = db_lines[idx_l + 1]
+                        if not re.search(r"DETAIL\s+BILL|XXX-XX-", nxt_h, re.I):
+                            # Extract word aligned under the plan column (ignoring NUMBER/CODE/E)
+                            cleaned_nxt = re.sub(r"\b(NUMBER|CODE|E|X|S)\b", " ", nxt_h)
+                            extra_words = [w for w in cleaned_nxt.split() if re.fullmatch(r"[A-Za-z][A-Za-z0-9\-]{2,}", w)]
+                            if extra_words and len(hdr_toks) == 1 and len(hdr_toks[0].split()) == 1:
+                                hdr_toks.append(" ".join(extra_words))
+                    raw_pl = " ".join(t for t in hdr_toks if t).strip()
+                    cur_non_med = bool(_is_non_medical(raw_pl))
+                    cur_plan = _enrich_detail_bill_plan(raw_pl, cur_grp) if not cur_non_med else raw_pl
+                    continue
+                if cur_non_med:
+                    continue
+                m_r = _db_row_re.match(raw_ln)
+                if not m_r:
+                    continue
+                sub_id_db = m_r.group(1).strip()
+                raw_nm_db = re.sub(r"\s+", " ", m_r.group(2)).strip()
+                gender_db = m_r.group(3).strip().upper()
+                raw_tier_db = re.sub(r"\s+", " ", m_r.group(4)).strip().upper()
+                std_tier_db = _db_tier_map.get(raw_tier_db, "EE")
+                med_amt = float(m_r.group(5).replace(",", ""))
+                tot_amt_str = m_r.group(7) or m_r.group(6) or m_r.group(5)
+                tot_amt = float(tot_amt_str.replace(",", ""))
+                prem_val = tot_amt if tot_amt > 0 else med_amt
+                if prem_val <= 0:
+                    continue
+                dedup_k = (sub_id_db, raw_nm_db.upper(), cur_grp)
+                if dedup_k in db_seen:
+                    continue
+                db_seen.add(dedup_k)
+                fn_db, ln_db = split_full_name(raw_nm_db)
+                db_recs.append(InvoiceRecord(
+                    first=fn_db,
+                    last=ln_db,
+                    raw_name=raw_nm_db,
+                    gender=gender_db,
+                    tier=std_tier_db,
+                    plan=cur_plan,
+                    raw_plan=cur_plan,
+                    premium=round(prem_val, 2),
+                    current_premium=round(prem_val, 2),
+                    service_period=db_period,
+                    total_amount=round(prem_val, 2),
+                    status="Active",
+                    sub_id=sub_id_db,
+                    group_no=cur_grp,
+                    source=doc.name,
+                    raw_data={"raw_tier": raw_tier_db, "detail_bill_group": cur_grp},
+                ))
+                db_total_med += Decimal(str(round(prem_val, 2)))
+            if db_recs:
+                return db_recs, {
+                    "service_period": db_period,
+                    "current_charges": db_total_med.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP),
+                }
 
         # Check for HCSC / BCBS 'SUBSCRIBER FEES' columnar statement format:
         # <sub_id 8-14 digits> <LAST , FIRST> <cat 4 digits> <product code> <tier> [change reason] [retro] <current> <total>
@@ -1111,7 +1261,7 @@ def parse_invoice(doc: RawDoc, all_docs: list[RawDoc] | None = None) -> InvoiceD
     det_recs: list[InvoiceRecord] = []
     if not recs:
         m_recs, m_meta = _records_from_meritain_statement(doc)
-        c_recs, c_meta = _records_from_carrier_statement(doc)
+        c_recs, c_meta = _records_from_carrier_statement(doc, all_docs=all_docs)
         if m_recs and not c_recs:
             c_recs = m_recs
             c_meta.update(m_meta)
@@ -1296,9 +1446,20 @@ def select_invoices(invs: list[InvoiceDoc]) -> tuple[list[InvoiceDoc], list[str]
                 findings.append(f"{other.path}: no medical plan lines found (non-premium / payroll invoice) "
                                 f"- excluded from invoice comparison.")
                 continue
-            same_period = other.period_end == top.period_end
+            same_period = bool(
+                other.period_end == top.period_end
+                or (
+                    other.period_end and top.period_end
+                    and abs((other.period_end - top.period_end).days) <= 2
+                )
+                or (
+                    other.period_start and top.period_start
+                    and (other.period_start.year, other.period_start.month)
+                    == (top.period_start.year, top.period_start.month)
+                )
+            )
             if same_period and _overlap(top.records, other.records) < 0.30 and not other.revised:
-                selected.append(other)        # same period, different employee set => another division
+                selected.append(other)        # same period, different employee set => another division/entity
             # otherwise: superseded / duplicate -> excluded
 
     # combined entities detected under 'default' may include different divisions in one group
@@ -1333,8 +1494,19 @@ def combine_records(selected: list[InvoiceDoc]) -> list[InvoiceRecord]:
     for inv in selected:
         for r in inv.records:
             k = name_key(r.first, r.last)
+            # Preserve distinct single-initial subscribers sharing a surname (e.g. 'LOPEZ,A.' vs 'LOPEZ,G.')
+            # and never collapse two records carrying different explicit subscriber IDs.
+            if " " not in k:
+                f_init = re.sub(r"[^a-z]", "", (r.first or "").lower())
+                if f_init:
+                    k = f"{k}|{f_init}"
             if k in seen:
                 ex = seen[k]
+                if ex.sub_id and r.sub_id and ex.sub_id != r.sub_id:
+                    k = f"{k}|{r.sub_id}"
+                    seen[k] = r
+                    out.append(r)
+                    continue
                 for f in ("tier", "dob", "gender", "zip", "plan", "raw_plan", "premium", "current_premium",
                           "retro_amount", "retro_code", "retro_period", "service_period", "total_amount",
                           "status", "sub_id"):

@@ -1376,24 +1376,28 @@ class RepairEngine:
                 continue
 
             ln = (emp.last or "").strip().lower()
+            ln_alpha = re.sub(r"[^a-z]", "", ln)
             fn = (emp.first or "").strip().lower()
-            if not ln or not fn:
+            if not ln_alpha or not fn:
                 continue
             first_init = fn[0]
 
             matched_rec = None
             # 1. Check existing parsed invoice records
             for r in invs:
-                if r.last and r.last.lower() == ln and r.first and r.first[0].lower() == first_init:
+                r_ln_alpha = re.sub(r"[^a-z]", "", (r.last or "").lower())
+                if r_ln_alpha and r_ln_alpha == ln_alpha and r.first and r.first[0].lower() == first_init:
                     matched_rec = r
                     break
 
             # 2. If not in parsed records, scan invoice text lines
             if matched_rec is None and full_inv_text:
+                ln_pats = {re.escape(ln), re.escape(ln_alpha)}
+                ln_re_grp = "|".join(sorted(ln_pats))
                 for idx, line in enumerate(lines):
                     m_match = (
-                        re.search(rf"(?i)\b{re.escape(ln)}\s*,\s*{re.escape(first_init)}\b", line) or
-                        re.search(rf"(?i)\b{re.escape(first_init)}\.?\s+{re.escape(ln)}\b", line)
+                        re.search(rf"(?i)\b(?:{ln_re_grp})\s*,\s*{re.escape(first_init)}\b", line) or
+                        re.search(rf"(?i)\b{re.escape(first_init)}\.?\s+(?:{ln_re_grp})\b", line)
                     )
                     if m_match:
                         amts = re.findall(r"\$?\(?\d[\d,]*\.\d{2}\)?", line)

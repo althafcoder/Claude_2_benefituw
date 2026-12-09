@@ -503,7 +503,8 @@ def build_invoice_docs_from_renewal_rosters(ren_docs: list[RenewalDoc]) -> list[
             fn = clean(rec.get("first"))
             ln = clean(rec.get("last"))
             if not fn or not ln:
-                fn, ln = split_full_name(raw_name)
+                spaced_raw = re.sub(r"([a-z])([A-Z])", r"\1 \2", raw_name)
+                fn, ln = split_full_name(spaced_raw)
             tier = std_coverage(rec.get("tier") or rec.get("raw_tier")) or "EE"
             ir = InvoiceRecord(
                 first=fn,
