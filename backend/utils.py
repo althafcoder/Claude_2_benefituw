@@ -263,7 +263,7 @@ def std_zip(v) -> tuple[str, bool]:
 
 # ------------------------------------------------------------- coverage ----
 _COVERAGE_MAP = {
-    "ee": "EE", "e": "EE", "emp": "EE", "employee": "EE", "employeeonly": "EE", "eeonly": "EE",
+    "ee": "EE", "e": "EE", "eo": "EE", "eeo": "EE", "emp": "EE", "employee": "EE", "employeeonly": "EE", "eeonly": "EE",
     "subscriberonly": "EE", "subscriber": "EE", "single": "EE", "individual": "EE", "self": "EE",
     "es": "ES", "s": "ES", "eesp": "ES", "eespouse": "ES", "employeespouse": "ES", "employeeandspouse": "ES",
     "employeeplusspouse": "ES", "subscriberspouse": "ES", "subscriberandspouse": "ES",
@@ -276,7 +276,7 @@ _COVERAGE_MAP = {
     "employeeandchildren": "EC", "employeepluschild": "EC", "employeepluschildren": "EC",
     "subscriberchild": "EC", "subscriberchildren": "EC",
     "empchild": "EC", "empchildren": "EC", "child": "EC", "children": "EC",
-    "fam": "FAM", "family": "FAM", "employeefamily": "FAM", "eefamily": "FAM",
+    "fam": "FAM", "family": "FAM", "employeefamily": "FAM", "eefamily": "FAM", "efam": "FAM",
     "employeeplusfamily": "FAM", "subscriberfamily": "FAM", "eefam": "FAM", "empfamily": "FAM",
     "ef": "FAM", "ee+f": "FAM", "eef": "FAM", "f": "FAM",
     "ne": "NE", "i": "NE", "noteligible": "NE", "ineligible": "NE", "noteligibleforcoverage": "NE",

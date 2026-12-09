@@ -67,8 +67,8 @@ _MISSING_INVOICE_BOILERPLATE_RE = re.compile(
     re.I,
 )
 _SBC_PROSE_DUPLICATE_RE = re.compile(
-    r"(?:^sbcs?\s*:|please\s+provide\s+(?:the\s+)?(?:complete\s+)?(?:carrier\s+)?sbcs?\b|"
-    r"not\s+official\s+(?:carrier|cms[\-\s]format)\s+sbcs?|does\s+not\s+replace\s+the\s+official\s+carrier\s+sbc)",
+    r"(?:^sbcs?\s*:|please\s+provide\s+(?:the\s+)?(?:complete\s+|official\s+|carrier\s+)?(?:[a-z0-9&\-\s]{0,30}?\s+)?sbcs?\b|"
+    r"not\s+(?:an?\s+)?(?:official\s+)?(?:carrier|cms[\-\s]format|cms)\s+sbcs?|does\s+not\s+replace\s+the\s+official\s+(?:carrier\s+)?sbc)",
     re.I,
 )
 _WC_ONLY_RE = re.compile(
@@ -130,6 +130,13 @@ def _topic_fingerprint(text: str) -> str:
         return "blank_medical_status_group"
     if re.search(r"password\s+required\s+to\s+open|password[\-\s]protected", low):
         return "doc_access_locked"
+    if re.search(
+        r"(?:current\s+medical\s+invoice\s+or\s+benefit\s+enrollment\s+register\s+was\s+not\s+provided|"
+        r"no\s+member[\-\s]level\s+(?:carrier\s+)?invoice\s+or\s+benefit\s+enrollment\s+register\s+was\s+submitted|"
+        r"member[\-\s]level\s+medical\s+invoice\s+or\s+ber\s+(?:was\s+)?not\s+provided)",
+        low,
+    ):
+        return "missing_invoice"
     return ""
 
 
@@ -145,6 +152,8 @@ def _route_section(heading: str, text: str, *, is_florida: bool) -> str:
         return "GHQ"
     if _SBC_PROSE_DUPLICATE_RE.search(low):
         return "SBC"
+    if re.search(r"(?:level[\-\s]funded|self[\-\s]funded).*(?:claims|large[\-\s]claimant)|24\s+months?\s+of\s+(?:monthly\s+)?(?:medical\s+)?claims", low):
+        return "Claims Documents"
     return "Census vs. Invoice Comparison"
 
 

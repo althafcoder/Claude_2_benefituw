@@ -551,6 +551,11 @@ def write_census_sheet(ws, census: Census, prospect: Prospect, results: dict[int
     if "plan" in tc:
         wrap_cols.add(tc["plan"])
 
+    has_any_comparison = any(
+        (rr is not None and (rr.inv is not None or bool(rr.inv_name) or bool(rr.result and rr.result != "Dependent")))
+        for rr in (results or {}).values()
+    )
+
     for p in included_people:
         r = row
         row += 1
@@ -705,7 +710,7 @@ def write_census_sheet(ws, census: Census, prospect: Prospect, results: dict[int
         else:
             for col_idx in comp_cols.values():
                 _write_cell_safe(ws, r, col_idx, None)
-            if "result" in comp_cols:
+            if "result" in comp_cols and has_any_comparison:
                 res_cell = _write_cell_safe(ws, r, comp_cols["result"], "Dependent")
                 res_cell.font = _regular_font(base_font)
 
@@ -724,7 +729,7 @@ def write_census_sheet(ws, census: Census, prospect: Prospect, results: dict[int
                 (rr.tier if rr else "") if p.role == "EE" else "",
                 (rr.inv_premium if rr else None) if p.role == "EE" else None,
                 (rr.renewal_premium if rr else None) if p.role == "EE" else None,
-                (rr.result if rr else "") if p.role == "EE" else "Dependent",
+                (rr.result if rr else "") if p.role == "EE" else ("Dependent" if has_any_comparison else ""),
             )
 
     # 6. Full thin borders over A20:Z(last_data_row), zero bold data cells, auto-fit, clear freeze panes
@@ -1672,8 +1677,8 @@ def write_marsh_sheet(ws, census: Census, prospect: Prospect, results: dict[int,
                     sp.number_format = "$#,##0.00"
                     sp.alignment = Alignment(vertical="center", horizontal="right")
                 if "census_premium" in comp_cols:
-                    # Section 8.7: Column T = census monthly premium (including Most Used Plan); blank if Virgin/no comparison
-                    if has_any_comparison and not _is_non_enr_or_blank:
+                    # Section 8.7 / 19: Column T = census monthly premium (from census, proposal current rates, or Most Used Plan)
+                    if (has_any_comparison or p.premium is not None) and not _is_non_enr_or_blank:
                         c_prem_val = rr.inv_premium if (used_mup and rr.inv_premium is not None) else p.premium
                         if c_prem_val is not None:
                             tp = _write_cell_safe(ws, r, comp_cols["census_premium"], c_prem_val)
@@ -1702,7 +1707,7 @@ def write_marsh_sheet(ws, census: Census, prospect: Prospect, results: dict[int,
             c_dpl.number_format = "General"
             for col_idx in comp_cols.values():
                 _write_cell_safe(ws, r, col_idx, None)
-            if "result" in comp_cols:
+            if "result" in comp_cols and has_any_comparison:
                 res_cell = _write_cell_safe(ws, r, comp_cols["result"], "Dependent")
                 res_cell.font = _regular_font(base_font)
 

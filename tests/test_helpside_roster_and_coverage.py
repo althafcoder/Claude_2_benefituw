@@ -404,4 +404,360 @@ def test_detail_bill_multi_entity_hq_routing_pt30_and_inferred_dependents():
     assert classify(RawDoc(path=Path("Alpha_Omnia_Gold_Summary(1).PDF"), ext=".pdf", text="(cid:0)(cid:1)")) == "plan_design"
 
 
+def test_multi_offer_census_last_first_flip_deduction_register_and_rate_tier():
+    """Verify generic fixes for:
+    1. Multi-offer benefit census (Plan Type -> coverage, skipping unelected offer rows, ER+EE total premium, Waive Reason),
+    2. Explicit First/Last overriding single combined 'LAST FIRST' column + table-wide auto-flip + surname 'See' preserved,
+    3. PEO Deduction Register Detail parser (MED* only, Unicode hyphen, modal Monthly Prem EE + ER across pay dates),
+    4. Exact sub_id + 20-char truncated name match + dynamic rate-fingerprint tier & plan derivation.
+    """
+    import pandas as pd
+    from census_builder import build_census, refine_non_enrolled_statuses
+    from classifier import classify
+    from comparator import run_comparison
+    from invoice_parser import combine_records, parse_invoice, select_invoices
+    from models import Findings
+    from readers import RawDoc, RawTable
+
+    # 1. Single-column comma-less 'LAST FIRST [MIDDLE]' HR census + explicit-column multi-offer benefit census
+    hr_rows = [
+        ["Employee ID", "Employee Name", "Status Classification", "Birth Date", "Gender", "Last Hire Date"],
+        ["E1001", "ARANA JESSICA", "Active", "12/28/1998", "Female", "03/30/2026"],
+        ["E1002", "ACOSTA CAROLINA", "Active", "10/02/1964", "Female", "04/11/2016"],
+        ["E1003", "SEE BILL", "Active", "05/09/1973", "Male", "01/05/2018"],
+        ["E1004", "REYES KRISTINE MARIE FERNANDEZ", "Active", "11/13/1984", "Female", "09/01/2026"],
+        ["E1005", "GONZALEZ VICTOR M", "Active", "07/04/1980", "Male", "06/01/2020"],
+    ]
+    ins_rows = [
+        ["Insured Name", "Employee or Dependent", "Plan Type", "Employee ID", "Last Name", "First Name",
+         "Middle Name", "Relation Description", "ZIP Code", "Birth Date", "Gender",
+         "Plan Description", "Employer Contribution", "Employee Contribution", "Coverage", "Waive Reason"],
+        # Unelected offer row BEFORE elected Kaiser row for Jessica Arana
+        ["Arana, Jessica", "Employee", None, "E1001", "Arana", "Jessica", None, None, "90001", "12/28/1998", "Female", "EPO OA 8700", None, None, None, None],
+        ["Arana, Jessica", "Employee", "EMPLOYEE", "E1001", "Arana", "Jessica", None, None, "90001", "12/28/1998", "Female", "Kaiser HMO 3400", 321.97, 248.84, None, None],
+        # Waived employee Carolina Acosta (offer rows + Waive Reason only)
+        ["Acosta, Carolina", "Employee", None, "E1002", "Acosta", "Carolina", None, None, "90240", "10/02/1964", "Female", "EPO OA 8700", None, None, None, "Covered through Spouse"],
+        ["Acosta, Carolina", "Employee", None, "E1002", "Acosta", "Carolina", None, None, "90240", "10/02/1964", "Female", "Kaiser HMO 3400", None, None, None, "Covered through Spouse"],
+        # Bill See (surname 'See' must NOT be rejected as junk!) with EC + child Michelle See
+        ["See, Bill", "Employee", "EMPLOYEE + CHILD(REN)", "E1003", "See", "Bill", None, None, "90058", "05/09/1973", "Male", "EPO OA 8700", 574.85, 502.96, None, None],
+        ["See, Bill", "Dependent", "EMPLOYEE + CHILD(REN)", "E1003", "See", "Michelle", None, "CHILD", "90058", "04/15/2004", "Female", "EPO OA 8700", None, None, None, None],
+        # Kristine Reyes: unelected offer rows only on 7/1 census (enrolled later on Nov Deduction Register!)
+        ["Reyes, Kristine Marie Fernandez", "Employee", None, "E1004", "Reyes", "Kristine Marie", "Fernandez", None, "90058", "11/13/1984", "Female", "EPO OA 8700", None, None, None, None],
+    ]
+    d_hr = RawDoc(path=Path("Alpha_Employee_Census.xlsx"), ext=".xlsx", text="", tables=[RawTable(name="Employee Census", df=pd.DataFrame(hr_rows))])
+    d_ins = RawDoc(path=Path("Alpha_Insurance_Census.xlsx"), ext=".xlsx", text="", tables=[RawTable(name="Insurance", df=pd.DataFrame(ins_rows))])
+    census, meta = build_census([d_hr, d_ins])
+    refine_non_enrolled_statuses(census)
+
+    by_id = {e.sub_id: e for e in census.employees}
+    assert len(by_id) == 5
+    # Explicit First/Last won on E1001-E1004 AND E1005 auto-flipped from 'GONZALEZ VICTOR M' -> First='Victor M', Last='Gonzalez'
+    assert (by_id["E1001"].first, by_id["E1001"].last) == ("Jessica", "Arana")
+    assert (by_id["E1003"].first, by_id["E1003"].last) == ("Bill", "See")
+    assert (by_id["E1005"].first, by_id["E1005"].last) == ("Victor M", "Gonzalez")
+    # Multi-offer filtering: Arana got Kaiser (NOT earlier EPO offer), Acosta got WO, See got EC + full $1077.81 + child Michelle
+    assert by_id["E1001"].plan == "Kaiser HMO 3400" and by_id["E1001"].coverage == "EE" and by_id["E1001"].premium == 570.81
+    assert by_id["E1002"].coverage == "WO" and by_id["E1002"].plan in ("", "NA")
+    assert by_id["E1003"].coverage == "EC" and by_id["E1003"].premium == 1077.81
+    assert [d.display for d in by_id["E1003"].dependents] == ["Michelle See"]
+    assert by_id["E1004"].coverage == ""
+
+    # 2. PEO Deduction Register PDF classification & deterministic parser (Unicode hyphen + 20-char name truncation)
+    dr_text = (
+        "ALPHA CORP\n"
+        "Deduction Register Detail Only\n"
+        "Pay Dates from 11/01/2026 to 11/30/2026\n"
+        "Emp ID Employee Name Ded Code Benefit Plan EE Amt ER Amt Total Amt Retained Returned Monthly Monthly Pay Date Check\n"
+        "Amount Amount Prem EE Prem ER Number\n"
+        "E1001 Arana, Jessica 401KAR 401KCR 0.00 0.00 0.00 0.00 0.00 0.00 0.00 11/05/261001\n"
+        "E1001 Arana, Jessica MED125 KAISER\u2011MP\u2011 124.42 160.98 285.40 0.00 0.00 248.84 321.97 11/05/261001\n"
+        "E1001 Arana, Jessica MED125 KAISER\u2011MP\u2011 124.42 160.98 285.40 0.00 0.00 248.84 321.97 11/19/261002\n"
+        "E1003 See, Bill MED125 AETNA\u2011EPO8 251.48 287.42 538.90 0.00 0.00 502.96 574.85 11/05/261003\n"
+        "E1004 Reyes, Kristine Mari MED125 AETNA\u2011EPO8 251.48 287.42 538.90 0.00 0.00 502.96 574.85 11/05/261004\n"
+    )
+    dr_doc = RawDoc(path=Path("Alpha_Deduction_Register_Report_Nov_2026.pdf"), ext=".pdf", text=dr_text)
+    assert classify(dr_doc) == "invoice"
+    inv_doc = parse_invoice(dr_doc)
+    assert len(inv_doc.records) == 3  # 401K skipped & duplicate pay dates collapsed
+    selected, _, period = select_invoices([inv_doc])
+    combined = combine_records(selected)
+    assert len(combined) == 3 and period == "NOV 2026"
+
+    # 3. Comparison: E1004 (20-char truncated 'Reyes, Kristine Mari') matched via sub_id/prefix AND derives EC + EPO OA 8700 from $1077.81 rate!
+    F = Findings()
+    results = run_comparison(census, combined, renewal=None, have_invoice=True, meta=meta, F=F)
+    assert results[id(by_id["E1001"])].tier == "EE"
+    assert results[id(by_id["E1003"])].tier == "EC"
+    assert results[id(by_id["E1004"])].inv_name == "Reyes, Kristine Mari"
+    assert results[id(by_id["E1004"])].match_pct == 100
+    assert by_id["E1004"].coverage == "EC"
+    assert by_id["E1004"].plan == "EPO OA 8700"
+
+    # 4. Simulate Live-mode Blueprint schema where 'Coverage Tier' is already mapped directly to 'coverage'
+    #    (no 'plan_type' column): unelected offer rows must STILL be skipped cleanly!
+    ins_rows_live = [
+        ["Insured Name", "Employee or Dependent", "Coverage Tier", "Employee ID", "Last Name", "First Name",
+         "ZIP Code", "Birth Date", "Gender", "Plan Description", "Employer Contribution", "Employee Contribution", "Waive Reason"],
+        ["Acosta, Carolina", "Employee", None, "E1002", "Acosta", "Carolina", "90240", "10/02/1964", "Female", "EPO OA 8700", None, None, "Covered through Spouse"],
+        ["Acosta, Carolina", "Employee", None, "E1002", "Acosta", "Carolina", "90240", "10/02/1964", "Female", "Kaiser HMO 3400", None, None, "Covered through Spouse"],
+        ["Arana, Jessica", "Employee", None, "E1001", "Arana", "Jessica", "90001", "12/28/1998", "Female", "EPO OA 8700", None, None, None],
+        ["Arana, Jessica", "Employee", "EMPLOYEE", "E1001", "Arana", "Jessica", "90001", "12/28/1998", "Female", "Kaiser HMO 3400", 321.97, 248.84, None],
+        ["See, Bill", "Employee", None, "E1003", "See", "Bill", "90058", "05/09/1973", "Male", "Kaiser HMO 3400", None, None, None],
+        ["See, Bill", "Employee", "EMPLOYEE + CHILD(REN)", "E1003", "See", "Bill", "90058", "05/09/1973", "Male", "EPO OA 8700", 574.85, 502.96, None],
+    ]
+    d_ins_live = RawDoc(path=Path("Alpha_Insurance_Live.xlsx"), ext=".xlsx", text="", tables=[RawTable(name="Insurance", df=pd.DataFrame(ins_rows_live))])
+    c_live, _ = build_census([d_ins_live])
+    refine_non_enrolled_statuses(c_live)
+    by_id_live = {e.sub_id: e for e in c_live.employees}
+    assert by_id_live["E1002"].coverage == "WO" and by_id_live["E1002"].plan in ("", "NA")
+    assert by_id_live["E1001"].coverage == "EE" and by_id_live["E1001"].plan == "Kaiser HMO 3400"
+    assert by_id_live["E1003"].coverage == "EC" and by_id_live["E1003"].plan == "EPO OA 8700"
+
+
+def test_coverage_term_date_scenario2_proposal_rates_dep_col_o_and_claims_email(tmp_path):
+    """Verify 4 generic, instruction-driven upgrades (zero hardcoding):
+    1. Past Coverage Termination Date on medical rows clears active tier/plan to Coverage Not Determined
+       (while future/year-end termination dates stay active, newer active medical rows override old termed rows,
+       terminated dependents are excluded, and 'Decline' is never misclassified into inferred_non_med_plans).
+    2. Proposal/rate-schedule 'Tier [Subs] Current Renewal' tables populate Col T (Census Monthly Premium)
+       and Summary Current Invoice Premium in Scenario 2 (have_invoice=False, renewal_required=False)
+       without populating Renewal Premium or Cols K-S.
+    3. Dependent Col O (Comparison Result) stays blank when have_invoice=False.
+    4. check_claims_required scans full document text (>3,000 chars), emits Claims Documents when <24 months
+       of claims are submitted (and omits it when >=24 months + large claimant report are present),
+       and deduplicates overlapping SBC & missing-invoice bullets.
+    """
+    import openpyxl
+    import pandas as pd
+    from census_builder import build_census, refine_non_enrolled_statuses
+    from comparator import run_comparison
+    from models import Findings, Prospect
+    from readers import RawDoc, RawTable
+    from renewal_parser import parse_renewal
+    from router import build_missing_information_email_parts, check_claims_required, determine_routing
+    import census_config as C
+    from workbook_writer import write_marsh_sheet
+
+    # 1. Benefit report with export date 11/16/2026 + Coverage Termination Date + generic 'Level' column
+    rows = [
+        ["Created By: Admin, Test on 11/16/2026 06:21 PM", None, None, None, None, None, None, None, None, None, None, None],
+        ["Records Listed: 10", None, None, None, None, None, None, None, None, None, None, None],
+        ["Record Type", "Dependent Relationship", "First Name", "Last Name", "Birthdate", "Gender", "Zip", "State", "Coverage Termination Date", "Benefit", "Level", "Plan"],
+        # Active EE + Child (blank term date)
+        ["employee", None, "Alex", "Rivera", "05/28/1982", "M", "84119", "UT", None, "Medical", "Employee + Child(ren)", "HSA $6000 Plan"],
+        ["dependent", "Child", "Sam", "Rivera", "10/25/2012", "M", None, None, None, "Medical", "Employee + Child(ren)", "HSA $6000 Plan"],
+        # Terminated dependent (01/31/2026 < 11/16/2026) -> excluded
+        ["dependent", "Child", "OldDep", "Rivera", "04/01/2010", "M", None, None, "01/31/2026", "Medical", "Employee Only", "HSA $6000 Plan"],
+        # Employee with past medical Coverage Termination Date (02/28/2026 < 11/16/2026) -> Coverage Not Determined
+        ["employee", None, "Pat", "Gomez", "12/13/1978", "F", "84115", "UT", "02/28/2026", "Medical", "Employee Only", "HSA $6000 Plan"],
+        ["employee", None, "Pat", "Gomez", "12/13/1978", "F", "84115", "UT", "02/28/2025", "Dental", "Decline", "Decline"],
+        # Employee with scheduled year-end Coverage Termination Date (12/31/2026 > 11/16/2026) -> stays ACTIVE
+        ["employee", None, "Jordan", "Lee", "01/14/1988", "F", "84103", "UT", "12/31/2026", "Medical", "Employee Only", "HSA $6000 Plan"],
+        # Employee with old termed medical row followed by newer active medical row -> active row wins
+        ["employee", None, "Taylor", "Kim", "06/06/1990", "M", "84101", "UT", "01/31/2026", "Medical", "Employee Only", "HSA $6000 Plan"],
+        ["employee", None, "Taylor", "Kim", "06/06/1990", "M", "84101", "UT", None, "Medical", "Employee Only", "HSA $6000 Plan"],
+        # Declined employee across Medical + Dental + Vision -> WO (not blank!)
+        ["employee", None, "Chris", "Vega", "11/06/1965", "M", "84115", "UT", "01/31/2023", "Medical", "Decline", "Decline"],
+        ["employee", None, "Chris", "Vega", "11/06/1965", "M", "84115", "UT", "01/31/2023", "Dental", "Decline", "Decline"],
+    ]
+    c_doc = RawDoc(path=Path("Alpha_Medical_Census.xlsx"), ext=".xlsx", text="", tables=[RawTable(name="Benefit Report", df=pd.DataFrame(rows))])
+    census, meta = build_census([c_doc])
+    refine_non_enrolled_statuses(census)
+
+    by_emp = {e.display: e for e in census.employees}
+    assert by_emp["Alex Rivera"].coverage == "EC"
+    assert [d.display for d in by_emp["Alex Rivera"].dependents] == ["Sam Rivera"]
+    assert by_emp["Pat Gomez"].coverage == "" and by_emp["Pat Gomez"].plan == ""
+    assert any("medical coverage termination 02/28/2026" in n[0].lower() for n in by_emp["Pat Gomez"].notes)
+    assert by_emp["Jordan Lee"].coverage == "EE" and by_emp["Jordan Lee"].plan == "HSA $6000 Plan"
+    assert by_emp["Taylor Kim"].coverage == "EE" and not any("medical coverage termination" in n[0].lower() for n in by_emp["Taylor Kim"].notes)
+    assert by_emp["Chris Vega"].coverage in ("WO", "RC")
+
+    # 2. Proposal PDF with Current vs Renewal tier table + 'Level Funded' past char 3,000
+    prop_text = (
+        ("Plan overview boilerplate text. " * 140)
+        + "\nFunding Details\n"
+        + "HSA 6000\n"
+        + "AlphaHealth Network\n"
+        + "Tier Subs Current Renewal\n"
+        + "Employee 62 $279.99 $309.00\n"
+        + "Emp + Spouse 3 $603.01 $665.48\n"
+        + "Emp + Child(ren) 3 $470.49 $519.23\n"
+        + "Emp + Family 3 $839.48 $926.45\n"
+        + "Monthly Cost $23,098 $25,491\n"
+        + "General Terms: AlphaHealth is pleased to present this Proposal for a Level Funded Health plan.\n"
+    )
+    prop_doc = RawDoc(path=Path("Proposal_Alpha.pdf"), ext=".pdf", text=prop_text)
+    rd = parse_renewal(prop_doc)
+    assert rd.current_rates[("HSA 6000", "EE")] == 279.99
+    assert rd.current_rates[("HSA 6000", "EC")] == 470.49
+    assert rd.rates[("HSA 6000", "EE")] == 309.00
+
+    # Scenario 2 comparison: have_invoice=False, renewal_required=False
+    meta["proposal_current_rate_docs"] = [rd]
+    F = Findings()
+    results = run_comparison(census, [], renewal=None, meta=meta, F=F, have_invoice=False, renewal_required=False)
+    assert by_emp["Alex Rivera"].premium == 470.49
+    assert by_emp["Jordan Lee"].premium == 279.99
+    assert by_emp["Pat Gomez"].premium is None
+    assert results[id(by_emp["Alex Rivera"])].renewal_premium is None
+    assert F.plan_rates[("HSA $6000 Plan", "EE")] == 279.99
+    assert F.plan_rates[("HSA $6000 Plan", "EC")] == 470.49
+
+    # 3. Marsh workbook: Col T has Census Monthly Premium, Cols K-S blank, dependent Col O blank
+    out_xlsx = tmp_path / "Alpha_Marsh.xlsx"
+    prospect = Prospect(company="Alpha Co", state="UT")
+    wb_m = openpyxl.load_workbook(C.MARSH_TEMPLATE_PATH)
+    write_marsh_sheet(wb_m["Group Info + Census"], census, prospect, results)
+    wb_m.save(out_xlsx)
+    wb_m.close()
+    wb = openpyxl.load_workbook(out_xlsx, data_only=True)
+    ws = wb["Group Info + Census"]
+    rows_out = {f"{ws.cell(r, 2).value} {ws.cell(r, 3).value}": r for r in range(14, ws.max_row + 1) if ws.cell(r, 2).value}
+    r_alex = rows_out["Alex Rivera"]
+    r_sam = rows_out["Sam Rivera"]
+    r_pat = rows_out["Pat Gomez"]
+    assert ws.cell(r_alex, 20).value == 470.49  # Col T Census Monthly Premium
+    assert ws.cell(r_alex, 15).value is None    # Col O Comparison Result blank in Scenario 2
+    assert ws.cell(r_alex, 19).value is None    # Col S Renewal Premium blank (non-PEO)
+    assert ws.cell(r_sam, 15).value is None     # Dependent Col O blank when have_invoice=False
+    assert ws.cell(r_pat, 8).value is None and ws.cell(r_pat, 10).value is None
+    wb.close()
+
+    # 4. Claims Documents detection (>3000 chars) + 12-month vs 24-month logic + SBC/invoice bullet dedup
+    req, _ = check_claims_required(prospect, enrolled_medical_count=70, docs=[prop_doc])
+    assert req is True
+    claims_12_df = pd.DataFrame([["Year", "Month", "Total Claim Spend"]] + [["2026", m, "$1,000.00"] for m in [
+        "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"
+    ]])
+    claims_12_doc = RawDoc(path=Path("paid_claims_by_month.csv"), ext=".csv", text="", tables=[RawTable(name="paid", df=claims_12_df)])
+    large_doc = RawDoc(path=Path("large_claimant_paid.csv"), ext=".csv", text="Large Claimants", tables=[])
+    F.notes.append("No member-level carrier invoice or Benefit Enrollment Register was submitted. Please provide the most recent invoice.")
+    F.notes.append("Please provide the official AlphaHealth SBC for the HSA $6000 Plan. The proposal PDF is a plan summary and rate proposal, not a CMS SBC.")
+    routing = determine_routing(prospect)
+    _, secs_12 = build_missing_information_email_parts(
+        prospect=prospect, routing=routing, findings=F, census=census,
+        have_census=True, have_invoice=False, have_renewal=False,
+        renewal_required=False, claims_required=True, ghq_present=False, ghq_partial=False,
+        roles={"claims": [claims_12_doc, large_doc], "plan_design": []}, docs=[prop_doc, claims_12_doc, large_doc],
+    )
+    sec_map = dict(secs_12)
+    assert "Claims Documents" in sec_map
+    assert "12 month" in sec_map["Claims Documents"][0]
+    # Duplicate missing-invoice & carrier-qualified SBC bullets were deduplicated out of Comparison
+    comp_joined = " ".join(sec_map.get("Census vs. Invoice Comparison", [])).lower()
+    assert "not a cms sbc" not in comp_joined
+    assert comp_joined.count("benefit enrollment register") == 1
+
+    # Full 24 months + large claimant report -> Claims Documents omitted (zero false positive!)
+    claims_24_df = pd.DataFrame(
+        [["Year", "Month", "Total Claim Spend"]]
+        + [[yr, m, "$1,000.00"] for yr in ("2025", "2026") for m in [
+            "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"
+        ]]
+    )
+    claims_24_doc = RawDoc(path=Path("paid_claims_by_month.csv"), ext=".csv", text="", tables=[RawTable(name="paid", df=claims_24_df)])
+    _, secs_24 = build_missing_information_email_parts(
+        prospect=prospect, routing=routing, findings=Findings(), census=census,
+        have_census=True, have_invoice=False, have_renewal=False,
+        renewal_required=False, claims_required=True, ghq_present=False, ghq_partial=False,
+        roles={"claims": [claims_24_doc, large_doc], "plan_design": []}, docs=[prop_doc, claims_24_doc, large_doc],
+    )
+    assert "Claims Documents" not in dict(secs_24)
+
+
+def test_member_type_ft_pt_guard_unnamed_dependents_ztotal_and_cigna_level_funded_bill():
+    """Verify generic fixes for:
+    1. Column titled 'Member Type' containing 'Full Time'/'Part Time' (with Spouse/Child in Job Title)
+       is remapped from relationship -> worker_category (offline) AND safely handled if a Blueprint maps
+       it to relationship (live), preserving FT employees and excluding PT employees.
+    2. 'zTotal' footer row is excluded from person ingestion.
+    3. Multiple dependents with placeholder first name '(name not provided)' and distinct DOBs
+       are preserved as separate dependents (never merged by identical placeholder name).
+    4. Group Billing Detail level-funded statement parser extracts Total (Medical + Claims Funding),
+       attaches Adjustments retro row to matching subscriber (no duplicate subscriber), parses
+       Bill Start/End Dates, decodes EEO/E+FAM/COBRA prefix, and matches printed control totals.
+    """
+    import pandas as pd
+    from census_builder import build_census, refine_non_enrolled_statuses
+    from comparator import run_comparison
+    from invoice_parser import combine_records, parse_invoice, select_invoices
+    from models import Findings
+    from readers import RawDoc, RawTable
+    from submission_blueprint import verify_invoice_control_totals
+
+    rows = [
+        ["Group Identification Key Data", None, None, None, None, None, None, None, None, None],
+        ["Employee Last Name", "Employee First Name", "Coverage Level", "Gender", "DOB", "Home Zip", "Job Title", "Healthcare", "Member Type", "Annual Pay"],
+        ["Alpha", "John", "F", "M", "01/10/1974", "98115", "CTO", "Cigna Open Access Plus (MOAP0001)", "Full Time", 200000],
+        ["Alpha", "(name not provided)", None, "F", "05/07/1983", None, "Spouse", None, None, None],
+        ["Alpha", "(name not provided)", None, "M", "08/26/2014", None, "Child", None, None, None],
+        ["Alpha", "(name not provided)", None, "M", "11/17/2016", None, "Child", None, None, None],
+        ["Beta", "Alex", "E", "F", "04/09/1991", "11385", "Engineer", "Cigna Open Access Plus (MOAP0001)", "Full Time", 120000],
+        ["Gamma", "Sam", None, "M", "10/09/1989", "94040", "Manager", None, "Full Time", 110000],
+        ["Delta", "Casey", None, "F", "10/18/1997", "71112", "Assistant", None, "Part Time", 45000],
+        ["zTotal", "zTotal", None, None, None, None, None, None, None, None],
+    ]
+    c_doc = RawDoc(path=Path("Alpha_Census_2026.xlsx"), ext=".xlsx", text="", tables=[RawTable(name="Census", df=pd.DataFrame(rows))])
+    census, meta = build_census([c_doc])
+    refine_non_enrolled_statuses(census)
+
+    active_emps = [e for e in census.employees if not str(getattr(e, "disposition", "")).startswith("EXCLUDE_")]
+    assert sorted(e.display for e in active_emps) == ["Alex Beta", "John Alpha", "Sam Gamma"]
+    assert [e.display for e in census.excluded_employees] == ["Casey Delta"]
+    john = next(e for e in active_emps if e.display == "John Alpha")
+    assert len(john.dependents) == 3
+    assert sorted((d.role, str(d.dob)) for d in john.dependents) == [
+        ("CH", "2014-08-26"),
+        ("CH", "2016-11-17"),
+        ("SP", "1983-05-07"),
+    ]
+
+    # Cigna Group Premium Statement (Level-Funded: Fixed + Claims Funding = Total + Page 5 retro adjustment)
+    inv_text = (
+        "TRANSFER SUMMARY\n"
+        "Premium and Claims Funding for the Month of November 2026\n"
+        "Group: 00650001 Alpha Corp\n"
+        "Current Month Claims Funding $1,990.11\n"
+        "Total Transfer(3) $5,440.06\n"
+        "INVOICE STATEMENT BY GROUP\n"
+        "Bill Start Date: 11/01/2026\n"
+        "Bill End Date: 11/30/2026\n"
+        "Current Month Premium and/or Fees: $1,577.15\n"
+        "PLAN SUMMARY BY GROUP\n"
+        "MOAP0001 Open Access Plus Employee 1 $394.29 $394.29 $0.00 $394.29\n"
+        "MOAP0001 Open Access Plus Employee + Family 1 $1,182.86 $1,182.86 $0.00 $1,182.86\n"
+        "BILLING DETAIL BY GROUP\n"
+        "100000001 Alpha, John 0001 A001 MOAP0001 E+FAM $1,182.86 $1,182.86 $1,492.58 $2,675.44\n"
+        "100000002 Beta, Alex 0001 A001 MOAP0001 EEO $394.29 $394.29 $497.53 $891.82\n"
+        "Totals: $1,577.15 $1,577.15 $1,990.11 $3,567.26\n"
+        "BILLING DETAIL ADJUSTMENTS BY GROUP\n"
+        "Additions 100000001 Alpha, John 10/01/26 E+FAM MOAP0001 $828.00 $828.00 $1,044.80 $1,872.80\n"
+    )
+    inv_doc = parse_invoice(RawDoc(path=Path("GroupPremiumStatementRpt.pdf"), ext=".pdf", text=inv_text))
+    assert len(inv_doc.records) == 2
+    assert str(inv_doc.period_start) == "2026-11-01" and str(inv_doc.period_end) == "2026-11-30"
+    assert inv_doc.current_charges == 3567.26
+    assert inv_doc.total_due == 5440.06
+    selected, _, period = select_invoices([inv_doc])
+    assert period == "NOV 2026"
+    gate = verify_invoice_control_totals(selected)
+    assert gate["passed"] is True and gate["issues"] == []
+    combined = combine_records(selected)
+    john_inv = next(r for r in combined if r.sub_id == "100000001")
+    assert john_inv.tier == "FAM" and john_inv.premium == 2675.44 and john_inv.retro_amount == 1872.80
+
+    F = Findings()
+    results = run_comparison(census, combined, renewal=None, meta=meta, F=F, have_invoice=True, renewal_required=False)
+    assert results[id(john)].result == "Match" and results[id(john)].match_pct == 100
+    alex = next(e for e in active_emps if e.display == "Alex Beta")
+    assert results[id(alex)].result == "Match" and results[id(alex)].inv_premium == 891.82
+    sam = next(e for e in active_emps if e.display == "Sam Gamma")
+    assert sam.coverage == ""  # Coverage Not Determined, NOT fabricated WO
+
+
+
+
+
+
 

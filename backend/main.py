@@ -989,6 +989,9 @@ def _run_pipeline_impl(
             if _ac and _ac not in F.notes:
                 F.notes.append(_ac)
     meta["email_evidence"] = email_evs
+    _proposal_cur_rate_docs = [d for d in ren_docs if getattr(d, "current_rates", None)]
+    if _proposal_cur_rate_docs:
+        meta["proposal_current_rate_docs"] = _proposal_cur_rate_docs
     results = run_comparison(
         census, invoice_records, renewal_to_use, meta, F, have_invoice,
         renewal_required=ren_required, tracer=tracer,

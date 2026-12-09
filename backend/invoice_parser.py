@@ -80,6 +80,22 @@ def _is_fragment_name(raw: str) -> bool:
 # --------------------------------------------------------------- periods ----
 def detect_period(doc: RawDoc) -> tuple[Optional[date], Optional[date]]:
     lines = (doc.text or "").splitlines()
+    # 0. Explicit "Bill Start Date: MM/DD/YYYY ... Bill End Date: MM/DD/YYYY" (e.g. Cigna Group Premium Statement)
+    full_head = "\n".join(lines[:120])
+    m_bs = re.search(rf"bill(?:ing)?\s*start\s*date\s*[:\-]?\s*{_DATE}", full_head, re.I)
+    m_be = re.search(rf"bill(?:ing)?\s*end\s*date\s*[:\-]?\s*{_DATE}", full_head, re.I)
+    if m_bs and m_be:
+        a, b = parse_date(m_bs.group(1)), parse_date(m_be.group(1))
+        if a and b and a <= b:
+            return a, b
+    # 0b. "for the Month of <Month> <YYYY>"
+    m_mo = re.search(r"for\s+the\s+month\s+of\s+([A-Za-z]{3,9})\s+(20\d{2})\b", full_head, re.I)
+    if m_mo:
+        d = parse_date(f"{m_mo.group(1)} 1, {m_mo.group(2)}")
+        if d:
+            import calendar
+            _, last_day = calendar.monthrange(d.year, d.month)
+            return d, d.replace(day=last_day)
     # 1. Coverage month in statement lines e.g. "SEP 2026"
     for l in lines:
         m_cov = re.search(r'\b(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s+(20\d{2})\b', l, re.I)
@@ -1011,6 +1027,80 @@ def _records_from_carrier_statement(doc: RawDoc, all_docs: list[RawDoc] | None =
                     "current_charges": db_total_med.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP),
                 }
 
+        # Check for PEO Deduction Register Detail Report format:
+        # Columns: Emp ID | Employee Name | Ded Code | Benefit Plan | EE Amt | ER Amt | Total Amt |
+        #          Retained Amount | Returned Amount | Monthly Prem EE | Monthly Prem ER | Pay Date | Check Number
+        # Extracts medical deduction codes (MED*) and computes exact Monthly Total Premium = Monthly Prem EE + Monthly Prem ER,
+        # deduplicated per (Emp ID, Benefit Plan) across pay dates in the billing month.
+        if re.search(r"deduction\s+register", text[:4000], re.I) and re.search(r"prem\s+ee\s+prem\s+er|monthly\s+prem", text[:4000], re.I):
+            norm_txt = re.sub(r"[\u2010-\u2015\u2212]", "-", text)
+            m_pd = re.search(
+                r"Pay\s+Dates?\s+from\s+(\d{1,2}/\d{1,2}/\d{2,4})\s+to\s+(\d{1,2}/\d{1,2}/\d{2,4})",
+                norm_txt,
+                re.I,
+            )
+            dr_period = f"{m_pd.group(1)}-{m_pd.group(2)}" if m_pd else ""
+            dr_row_re = re.compile(
+                r"^\s*([A-Z]\d{4,7}|\d{4,8})\s+"
+                r"([A-Za-z][A-Za-z'\-\.\s]{1,40}?,\s*[A-Za-z][A-Za-z'\-\.\s]{0,40}?)\s+"
+                r"(MED[A-Z0-9\-]*)\s+"
+                r"([A-Za-z0-9\-\/]{3,25})\s+"
+                r"([\d,]+\.\d{2})\s+([\d,]+\.\d{2})\s+([\d,]+\.\d{2})\s+"
+                r"([\d,]+\.\d{2})\s+([\d,]+\.\d{2})\s+"
+                r"([\d,]+\.\d{2})\s+([\d,]+\.\d{2})\b"
+            )
+            from collections import Counter as _DrCounter
+            dr_buckets: dict[tuple[str, str], dict[str, Any]] = {}
+            for raw_ln in norm_txt.splitlines():
+                if re.match(r"^\s*---\s*\[TABLE", raw_ln):
+                    break
+                m_dr = dr_row_re.match(raw_ln)
+                if not m_dr:
+                    continue
+                emp_id_dr = m_dr.group(1).strip().upper()
+                raw_nm_dr = re.sub(r"\s+", " ", m_dr.group(2)).strip()
+                plan_dr = m_dr.group(4).strip().upper()
+                m_ee = float(m_dr.group(10).replace(",", ""))
+                m_er = float(m_dr.group(11).replace(",", ""))
+                m_tot = round(m_ee + m_er, 2)
+                if m_tot <= 0:
+                    continue
+                bk = (emp_id_dr, plan_dr)
+                entry = dr_buckets.setdefault(bk, {"raw_name": raw_nm_dr, "prems": []})
+                entry["prems"].append(m_tot)
+            dr_recs: list[InvoiceRecord] = []
+            dr_total = Decimal("0.00")
+            for (emp_id_dr, plan_dr), info in dr_buckets.items():
+                # Modal positive monthly premium across weekly/bi-weekly pay dates in the month
+                prem_counts = _DrCounter(info["prems"]).most_common()
+                best_prem = prem_counts[0][0] if prem_counts else 0.0
+                if best_prem <= 0:
+                    continue
+                fn_dr, ln_dr = split_full_name(info["raw_name"])
+                dr_recs.append(InvoiceRecord(
+                    first=fn_dr,
+                    last=ln_dr,
+                    raw_name=info["raw_name"],
+                    tier="",
+                    plan=plan_dr,
+                    raw_plan=plan_dr,
+                    premium=round(best_prem, 2),
+                    current_premium=round(best_prem, 2),
+                    service_period=dr_period,
+                    total_amount=round(best_prem, 2),
+                    status="Active",
+                    sub_id=emp_id_dr,
+                    source=doc.name,
+                    raw_data={"deduction_register": True, "pay_dates_billed": len(info["prems"])},
+                ))
+                dr_total += Decimal(str(round(best_prem, 2)))
+            if dr_recs:
+                return dr_recs, {
+                    "service_period": dr_period,
+                    "current_charges": dr_total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP),
+                    "entity_override": f"dedreg::{doc.name}",
+                }
+
         # Check for HCSC / BCBS 'SUBSCRIBER FEES' columnar statement format:
         # <sub_id 8-14 digits> <LAST , FIRST> <cat 4 digits> <product code> <tier> [change reason] [retro] <current> <total>
         if re.search(r"\bSUBSCRIBER\s+FEES\b", text, re.I):
@@ -1208,6 +1298,192 @@ def _records_from_carrier_statement(doc: RawDoc, all_docs: list[RawDoc] | None =
     return out, meta
 
 
+def _records_from_cigna_group_statement(doc: RawDoc) -> tuple[list[InvoiceRecord], dict[str, Any]]:
+    """Deterministic parser for Group Premium / Level-Funded Billing Detail Statements
+    (e.g. Cigna GroupPremiumStatementRpt with BILLING DETAIL BY GROUP & BILLING DETAIL ADJUSTMENTS BY GROUP).
+
+    Uses the full subscriber Total column (Medical + Claims Funding on level-funded bills, or Amount Due on
+    fully-insured bills), attaches retro adjustment rows to the matching subscriber instead of creating
+    duplicate subscriber rows, and computes exact printed control totals (current_charges, total_adjustments, total_due).
+    """
+    text = doc.text or ""
+    if not re.search(r"BILLING\s+DETAIL\s+BY\s+GROUP", text, re.I):
+        return [], {}
+
+    meta: dict[str, Any] = {}
+    is_cigna = bool(re.search(r"\bcigna\b", text, re.I))
+    m_grp = re.search(r"\bGroup\s*:\s*([A-Za-z0-9\-]{4,})", text, re.I)
+    if m_grp:
+        meta["group_number"] = m_grp.group(1).strip()
+
+    # 1. Map Plan ID -> Plan Description from PLAN SUMMARY BY GROUP
+    plan_desc_map: dict[str, str] = {}
+    _NON_MED_PLAN_RE = re.compile(r"\b(dental|vision|life|ad&?d|std|ltd|disability|accident|critical|hospital)\b", re.I)
+    _ps_re = re.compile(
+        r"^\s*([A-Z0-9]{4,12})\s+([A-Za-z][A-Za-z0-9 /\-\+&]{2,45}?)\s+"
+        r"(?:Employee(?:\s*\+\s*(?:Spouse|Child(?:\(ren\)|ren)?|Family))?|Family)\s+\d+\s+\$",
+        re.I,
+    )
+    for ln in text.splitlines():
+        m_ps = _ps_re.match(ln)
+        if m_ps:
+            pid = clean(m_ps.group(1)).upper()
+            pdesc = clean(m_ps.group(2))
+            if pid and pdesc and pid not in plan_desc_map:
+                plan_desc_map[pid] = pdesc
+
+    # 2. Extract subscriber detail rows strictly from BILLING DETAIL BY GROUP (stop before ADJUSTMENTS)
+    detail_start = re.search(r"BILLING\s+DETAIL\s+BY\s+GROUP", text, re.I)
+    adj_start = re.search(r"BILLING\s+DETAIL\s+ADJUSTMENTS\s+BY\s+GROUP", text, re.I)
+    if not detail_start:
+        return [], {}
+    detail_block = text[detail_start.start(): adj_start.start()] if (adj_start and adj_start.start() > detail_start.start()) else text[detail_start.start():]
+    adj_block = text[adj_start.start():] if adj_start else ""
+
+    _money_re = re.compile(r"-?\$?\s*[0-9,]+\.[0-9]{2}")
+    _det_re = re.compile(
+        r"^\s*(\d{5,12})\s+([A-Za-z][A-Za-z'\-\. ]+,\s*[A-Za-z][A-Za-z'\-\. ]+?)\s+"
+        r"([A-Za-z0-9]{2,6})\s+([A-Za-z0-9]{2,6})\s+([A-Z0-9]{4,12})\s+"
+        r"([CS]?(?:EEO|E\+FAM|E\+S|E\+C|EE|ES|EC|EF|FAM))\s+(.+)$",
+        re.I,
+    )
+
+    recs: list[InvoiceRecord] = []
+    by_sub_id: dict[str, InvoiceRecord] = {}
+    by_nk: dict[str, InvoiceRecord] = {}
+    detail_totals_sum: Optional[Decimal] = None
+
+    for ln in detail_block.splitlines():
+        s_ln = clean(ln)
+        if not s_ln:
+            continue
+        if re.match(r"^Totals?\s*:", s_ln, re.I):
+            t_monies = [to_money(m) for m in _money_re.findall(s_ln)]
+            t_monies = [x for x in t_monies if x is not None and x > 0]
+            if t_monies:
+                detail_totals_sum = Decimal(str(t_monies[-1])).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            continue
+        m_d = _det_re.match(ln)
+        if not m_d:
+            continue
+        emp_id = clean(m_d.group(1))
+        raw_nm = clean(m_d.group(2))
+        plan_id = clean(m_d.group(5)).upper()
+        raw_cov = clean(m_d.group(6)).upper()
+        tail = m_d.group(7)
+        monies = [to_money(x) for x in _money_re.findall(tail)]
+        monies = [x for x in monies if x is not None]
+        if not monies:
+            continue
+
+        pdesc = plan_desc_map.get(plan_id, "")
+        if pdesc and _NON_MED_PLAN_RE.search(pdesc):
+            continue
+        # Decode COBRA / State Continuation prefix ('C' / 'S' before EEO/E+S/E+C/E+FAM)
+        is_cobra = False
+        cov_clean = raw_cov
+        if len(raw_cov) >= 3 and raw_cov[0] in ("C", "S") and raw_cov[1:] in ("EEO", "E+FAM", "E+S", "E+C", "EE", "ES", "EC", "EF", "FAM"):
+            is_cobra = raw_cov[0] == "C"
+            cov_clean = raw_cov[1:]
+        tier = std_coverage(cov_clean)
+        if not tier:
+            continue
+
+        prem = round(float(monies[-1]), 2)
+        first, last = split_full_name(raw_nm)
+        if pdesc:
+            base_plan = f"Cigna {pdesc} ({plan_id})" if (is_cigna and "cigna" not in pdesc.lower()) else f"{pdesc} ({plan_id})"
+        else:
+            base_plan = plan_id
+
+        rec = InvoiceRecord(
+            first=first,
+            last=last,
+            raw_name=raw_nm,
+            tier=tier,
+            plan=base_plan,
+            raw_plan=base_plan,
+            premium=prem,
+            current_premium=prem,
+            total_amount=prem,
+            status="COBRA" if is_cobra else "Active",
+            sub_id=emp_id,
+            group_no=meta.get("group_number", ""),
+            source=doc.name,
+        )
+        recs.append(rec)
+        if emp_id:
+            by_sub_id[emp_id] = rec
+        nk = name_key(first, last)
+        if nk:
+            by_nk[nk] = rec
+
+    if not recs:
+        return [], {}
+
+    # 3. Attach BILLING DETAIL ADJUSTMENTS BY GROUP retro rows to matching subscribers
+    retro_list: list[dict[str, Any]] = []
+    total_adj_dec = Decimal("0.00")
+    if adj_block:
+        _adj_re = re.compile(
+            r"^\s*(Additions?|Terminations?|Changes?|Adjustments?|Retro\w*)\s+(\d{5,12})\s+"
+            r"([A-Za-z][A-Za-z'\-\. ]+,\s*[A-Za-z][A-Za-z'\-\. ]+?)\s+(\d{1,2}/\d{1,2}/\d{2,4})\s+(.+)$",
+            re.I,
+        )
+        for ln in adj_block.splitlines():
+            m_a = _adj_re.match(ln)
+            if not m_a:
+                continue
+            adj_type = clean(m_a.group(1))
+            a_id = clean(m_a.group(2))
+            a_name = clean(m_a.group(3))
+            a_eff = clean(m_a.group(4))
+            a_monies = [to_money(x) for x in _money_re.findall(m_a.group(5))]
+            a_monies = [x for x in a_monies if x is not None]
+            if not a_monies:
+                continue
+            adj_amt = round(float(a_monies[-1]), 2)
+            total_adj_dec += Decimal(str(adj_amt)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            af, al = split_full_name(a_name)
+            target = by_sub_id.get(a_id) or by_nk.get(name_key(af, al))
+            if target is not None:
+                target.retro_amount = round((target.retro_amount or 0.0) + adj_amt, 2)
+                target.retro_code = adj_type
+                target.retro_period = a_eff
+                target.total_amount = round((target.current_premium or 0.0) + (target.retro_amount or 0.0), 2)
+            retro_list.append({
+                "name": a_name,
+                "code": adj_type,
+                "period": a_eff,
+                "amount": adj_amt,
+            })
+
+    # 4. Printed Control Totals: Current Charges (= Premium + Claims Funding) and Total Transfer
+    if detail_totals_sum is not None:
+        meta["current_charges"] = detail_totals_sum
+    else:
+        m_cp = re.search(r"Current\s+Month\s+Premium(?:\s+and/or\s+Fees)?\s*[:\-]?\s*\$\s*([0-9,]+\.[0-9]{2})", text, re.I)
+        m_cf = re.search(r"Current\s+Month\s+Claims\s+Funding\s*[:\-]?\s*\$\s*([0-9,]+\.[0-9]{2})", text, re.I)
+        if m_cp:
+            cur_dec = Decimal(m_cp.group(1).replace(",", ""))
+            if m_cf:
+                cur_dec += Decimal(m_cf.group(1).replace(",", ""))
+            meta["current_charges"] = cur_dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+    if total_adj_dec != Decimal("0.00"):
+        meta["total_adjustments"] = total_adj_dec
+    if retro_list:
+        meta["retro_adjustments"] = retro_list
+
+    m_tt = re.search(r"Total\s+Transfer(?:\(\d+\))?\s*[:\-]?\s*\$\s*([0-9,]+\.[0-9]{2})", text, re.I)
+    if m_tt:
+        meta["total_due"] = Decimal(m_tt.group(1).replace(",", "")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    elif detail_totals_sum is not None:
+        meta["total_due"] = (detail_totals_sum + total_adj_dec).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+    return recs, meta
+
+
 def parse_invoice(doc: RawDoc, all_docs: list[RawDoc] | None = None) -> InvoiceDoc:
     start, end = detect_period(doc)
     # A payroll / wage document is not a benefit invoice: extract no employee records so it can never
@@ -1249,13 +1525,20 @@ def parse_invoice(doc: RawDoc, all_docs: list[RawDoc] | None = None) -> InvoiceD
                             if m_g:
                                 carrier_meta["group_number"] = m_g.group(1).strip()
 
-    # 0b. High-Fidelity Structured Carrier/TPA Statement Ingestion (Meritain Health statements)
+    # 0b. High-Fidelity Structured Carrier/TPA Statement Ingestion (Meritain Health & Cigna Group Premium Statements)
     if not recs and ("meritain" in (doc.text or "").lower() or "meritain" in doc.name.lower() or "DIVISION:" in (doc.text or "")):
         m_recs, m_meta = _records_from_meritain_statement(doc)
         if m_recs:
             recs = m_recs
             carrier_meta.update(m_meta)
             log.info("Successfully extracted %d structured records from Meritain statement: %s", len(recs), doc.name)
+
+    if not recs and re.search(r"BILLING\s+DETAIL\s+BY\s+GROUP", doc.text or "", re.I):
+        cg_recs, cg_meta = _records_from_cigna_group_statement(doc)
+        if cg_recs:
+            recs = cg_recs
+            carrier_meta.update(cg_meta)
+            log.info("Successfully extracted %d structured records from Group Billing Detail statement: %s", len(recs), doc.name)
 
     # 1. LLM-First semantic extraction (Matching Copilot Studio) with Mathematical Control-Total Verification (Upgrade 3)
     det_recs: list[InvoiceRecord] = []
@@ -1397,7 +1680,7 @@ def parse_invoice(doc: RawDoc, all_docs: list[RawDoc] | None = None) -> InvoiceD
 
     return InvoiceDoc(
         path=doc.name, records=recs, period_start=start, period_end=end,
-        entity=(m.group(1).upper() if m else "default"),
+        entity=(carrier_meta.get("entity_override") or (m.group(1).upper() if m else "default")),
         revised=bool(re.search(r"(revis|correct|amend|supersed)", low)),
         draft=bool(re.search(r"\b(draft|void|cancel)", low)),
         number=m_num.group(1) if m_num else "",

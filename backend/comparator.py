@@ -67,14 +67,32 @@ def match_employees(emps: list[Person], invs: list[InvoiceRecord]) -> dict[int, 
     used: set[int] = set()
     res: dict[int, tuple[int, float]] = {}
 
-    # pass 1 - subscriber id (must be corroborated by name or DOB)
+    def _is_truncated_prefix_match(e: Person, inv: InvoiceRecord) -> bool:
+        """Detect carrier/PEO fixed-width name truncation (e.g. 20-char fixed-width export)."""
+        rn = clean(inv.raw_name)
+        if not rn or len(rn) < 12:
+            return False
+        rn_norm = re.sub(r"[^a-z]", "", rn.lower())
+        if len(rn_norm) < 10:
+            return False
+        mid = clean(getattr(e, "middle_name", "") or "")
+        full_lfm = f"{e.last} {e.first} {mid}".strip()
+        full_flm = f"{e.first} {mid} {e.last}".strip()
+        for cand in (full_lfm, full_flm, f"{e.last} {e.first}", f"{e.first} {e.last}"):
+            c_norm = re.sub(r"[^a-z]", "", cand.lower())
+            if c_norm and c_norm.startswith(rn_norm):
+                return True
+        return False
+
+    # pass 1 - subscriber id (must be corroborated by name, truncated prefix, or DOB)
     idmap: dict[str, int] = {r.sub_id: j for j, r in enumerate(invs) if r.sub_id}
     for i, e in enumerate(emps):
         j = idmap.get(e.sub_id) if e.sub_id else None
         if j is not None and j not in used:
             s = name_similarity(emp_tok[i], inv_tok[j])
-            if s >= 0.5 or (e.dob and e.dob == invs[j].dob):
-                res[i] = (j, s)
+            trunc_ok = _is_truncated_prefix_match(e, invs[j])
+            if s >= 0.5 or trunc_ok or (e.dob and e.dob == invs[j].dob):
+                res[i] = (j, 1.0 if trunc_ok else s)
                 used.add(j)
 
     # pass 2 - identical normalised names (order-insensitive); DOB breaks ties
@@ -277,6 +295,21 @@ def match_employees(emps: list[Person], invs: list[InvoiceRecord]) -> dict[int, 
                 res[i] = (j_hit, 1.0)
                 used.add(j_hit)
 
+    # pass 2f - fixed-width truncated invoice name prefix match (e.g. 20-char truncation without sub_id)
+    for i, e in enumerate(emps):
+        if i in res or not e.first or not e.last:
+            continue
+        p_cands = [j for j, inv in enumerate(invs) if j not in used and _is_truncated_prefix_match(e, inv)]
+        if len(p_cands) == 1:
+            j_hit = p_cands[0]
+            competing = [
+                k for k, ek in enumerate(emps)
+                if k != i and k not in res and _is_truncated_prefix_match(ek, invs[j_hit])
+            ]
+            if not competing:
+                res[i] = (j_hit, 1.0)
+                used.add(j_hit)
+
     # pass 3 - fuzzy (typos, middle names); greedy best-first
     pairs = []
     for i, e in enumerate(emps):
@@ -307,6 +340,7 @@ def match_employees(emps: list[Person], invs: list[InvoiceRecord]) -> dict[int, 
 def run_comparison(census: Census, invs: list[InvoiceRecord], renewal: Optional[RenewalDoc],
                    meta: dict, F: Findings, have_invoice: bool,
                    renewal_required: bool = True, tracer=None) -> dict[int, RowResult]:
+    _orig_renewal = renewal
     if not renewal_required:
         renewal = None
         F.renewal_required = False
@@ -512,6 +546,93 @@ def run_comparison(census: Census, invs: list[InvoiceRecord], renewal: Optional[
             if note not in F.renewal_notes:
                 F.renewal_notes.append(note)
 
+    # Build dynamic rate-fingerprint lookup for invoices/deduction registers that omit a tier column
+    # (maps (inv_plan_upper, rounded_monthly_premium) -> majority (tier, full_census_plan_name)).
+    _rate_fp_votes: dict[tuple[str, float], Counter] = defaultdict(Counter)
+    _rate_fp_prem: dict[float, list[tuple[str, str]]] = defaultdict(list)
+    _inv_plan_to_census_plan: dict[str, Counter] = defaultdict(Counter)
+    if have_invoice:
+        for _mi, (_mj, _) in matches.items():
+            _me = emps[_mi]
+            _mi_rec = invs[_mj]
+            _mp = clean(_mi_rec.plan).upper()
+            _mcov = std_coverage(_me.coverage)
+            _mprem = round(float(_mi_rec.premium), 2) if _mi_rec.premium and _mi_rec.premium > 0 else None
+            if _mp and clean(_me.plan):
+                _inv_plan_to_census_plan[_mp][clean(_me.plan)] += 1
+            if _mp and _mcov in ACTIVE_TIERS and _mprem:
+                _rate_fp_votes[(_mp, _mprem)][(_mcov, clean(_me.plan))] += 1
+                if (_mcov, clean(_me.plan)) not in _rate_fp_prem[_mprem]:
+                    _rate_fp_prem[_mprem].append((_mcov, clean(_me.plan)))
+        # Also seed from census employees carrying explicit (plan, tier, premium)
+        for _ce in emps:
+            _ccov = std_coverage(_ce.coverage)
+            _cprem = round(float(_ce.premium), 2) if _ce.premium and _ce.premium > 0 else None
+            if _ccov in ACTIVE_TIERS and _cprem and clean(_ce.plan):
+                if (_ccov, clean(_ce.plan)) not in _rate_fp_prem[_cprem]:
+                    _rate_fp_prem[_cprem].append((_ccov, clean(_ce.plan)))
+    _rate_fp_exact: dict[tuple[str, float], tuple[str, str]] = {
+        k: cnt.most_common(1)[0][0] for k, cnt in _rate_fp_votes.items() if cnt
+    }
+
+    def _derive_tier_and_plan_from_rate(inv_rec: InvoiceRecord) -> tuple[str, str]:
+        if not inv_rec.premium or inv_rec.premium <= 0:
+            return "", ""
+        rp_key = clean(inv_rec.plan).upper()
+        prem_r = round(float(inv_rec.premium), 2)
+        if (rp_key, prem_r) in _rate_fp_exact:
+            return _rate_fp_exact[(rp_key, prem_r)]
+        # Allow $0.05 rounding tolerance within same invoice plan code
+        for (pk, pr), val in _rate_fp_exact.items():
+            if pk == rp_key and abs(pr - prem_r) <= 0.05:
+                return val
+        # Unique premium match across census rate table
+        cands = _rate_fp_prem.get(prem_r, [])
+        if len(cands) == 1:
+            return cands[0]
+        return "", ""
+
+    _proposal_cur_docs: list[RenewalDoc] = []
+    if not have_invoice:
+        for _pd in (meta.get("proposal_current_rate_docs") or []):
+            if getattr(_pd, "current_rates", None) and _pd not in _proposal_cur_docs:
+                _proposal_cur_docs.append(_pd)
+        if _orig_renewal is not None and getattr(_orig_renewal, "current_rates", None) and _orig_renewal not in _proposal_cur_docs:
+            _proposal_cur_docs.append(_orig_renewal)
+
+    def _proposal_current_rate_for(plan: str, tier: str) -> tuple[Optional[float], str]:
+        """Scenario 2 (no member-level invoice): look up explicit Current tier rate from a
+        submitted proposal/rate schedule without touching Renewal rates or Cols K-S."""
+        if not _proposal_cur_docs or tier not in ACTIVE_TIERS:
+            return None, ""
+        p_clean = clean(plan)
+        p_toks = {t for t in re.findall(r"[a-z0-9]+", p_clean.lower()) if t not in ("plan", "medical", "health", "option", "the")}
+        for pdoc in _proposal_cur_docs:
+            cr = getattr(pdoc, "current_rates", None) or {}
+            if not cr:
+                continue
+            cand_plans = sorted({pk for (pk, _tk) in cr.keys()})
+            matched_p = None
+            if p_clean:
+                matched_p = _match_plan_against_renewal(p_clean, pdoc)
+                if matched_p and (matched_p, tier) not in cr:
+                    matched_p = None
+                if not matched_p and p_toks:
+                    best_ov = 0
+                    for cp in cand_plans:
+                        cp_toks = {t for t in re.findall(r"[a-z0-9]+", cp.lower()) if t not in ("plan", "medical", "health", "option", "the")}
+                        ov = len(p_toks & cp_toks)
+                        if ov >= 2 and ov > best_ov and (cp, tier) in cr:
+                            best_ov = ov
+                            matched_p = cp
+            if not matched_p and len(cand_plans) == 1 and (cand_plans[0], tier) in cr:
+                matched_p = cand_plans[0]
+            if matched_p and (matched_p, tier) in cr:
+                return cr[(matched_p, tier)], matched_p
+        return None, ""
+
+    _used_proposal_current_rates = False
+
     for i, e in enumerate(emps):
         rr = RowResult()
         results[id(e)] = rr
@@ -590,6 +711,25 @@ def run_comparison(census: Census, invs: list[InvoiceRecord], renewal: Optional[
                         inv.tier = _der_t
                         if _der_note:
                             rr.notes.append((_der_note, False))
+                # Rate-fingerprint tier derivation for deduction registers / bills with no tier column
+                if not eff_inv_tier and inv.premium:
+                    _fp_tier, _fp_plan = _derive_tier_and_plan_from_rate(inv)
+                    if _fp_tier in ACTIVE_TIERS:
+                        eff_inv_tier = _fp_tier
+                        inv.tier = _fp_tier
+                        if not census_plan_raw and _fp_plan:
+                            e.plan = _fp_plan
+                            rr.plan_enrolled = _fp_plan
+                # If census already has a readable full plan name and invoice uses a short code, preserve full name for display
+                if census_plan_raw and inv.plan and _inv_plan_to_census_plan.get(clean(inv.plan).upper()):
+                    _top_cp = _inv_plan_to_census_plan[clean(inv.plan).upper()].most_common(1)[0][0]
+                    if _top_cp and clean(census_plan_raw).lower() == _top_cp.lower():
+                        rr.plan_enrolled = census_plan_raw
+                elif not census_plan_raw and inv.plan and _inv_plan_to_census_plan.get(clean(inv.plan).upper()):
+                    _top_cp = _inv_plan_to_census_plan[clean(inv.plan).upper()].most_common(1)[0][0]
+                    if _top_cp:
+                        e.plan = _top_cp
+                        rr.plan_enrolled = _top_cp
                 # Section 11.1A: when the census omitted coverage OR only supplied a boolean
                 # enrollment indicator ('YES', 'yes not sure', 'enrolled', 'active') without a
                 # specific tier code, adopt the authoritative coverage tier from the matched
@@ -867,6 +1007,23 @@ def run_comparison(census: Census, invs: list[InvoiceRecord], renewal: Optional[
                 if renewal and rr.renewal_premium is None:
                     cnt["missing_renewal"] += 1
 
+        # ================= Scenario 2: no member-level invoice provided
+        elif not have_invoice:
+            if cov in ACTIVE_TIERS:
+                c_plan = clean(e.plan)
+                if c_plan:
+                    rr.plan = c_plan
+                if e.premium is None:
+                    cur_amt, cur_p_key = _proposal_current_rate_for(c_plan, cov)
+                    if cur_amt is not None and cur_amt > 0:
+                        e.premium = cur_amt
+                        _used_proposal_current_rates = True
+                        rate_plan_key = c_plan or cur_p_key
+                        if rate_plan_key:
+                            F.plan_rates.setdefault((rate_plan_key, cov), cur_amt)
+                elif e.premium > 0 and c_plan:
+                    F.plan_rates.setdefault((c_plan, cov), round(float(e.premium), 2))
+
         # ---- summary bookkeeping: enrolled counts per plan/tier
         if cov in ACTIVE_TIERS and (rr.plan or have_invoice):
             F.plan_enrollment[(rr.plan, cov)] = F.plan_enrollment.get((rr.plan, cov), 0) + 1
@@ -948,12 +1105,20 @@ def run_comparison(census: Census, invs: list[InvoiceRecord], renewal: Optional[
             tier_clause = r.tier or "Employee Only"
             exc("Employee missing from census", r.raw_name, f"On invoice ({plan_clause}, {tier_clause}{prem_clause}){term_clause}")
 
+    if _used_proposal_current_rates:
+        _prop_note = (
+            "Member-level medical invoice or BER not provided; current tier rates populated from "
+            "the submitted proposal/rate schedule (current rates)."
+        )
+        if _prop_note not in F.notes:
+            F.notes.append(_prop_note)
+
     # ---- RowResult for dependents (covered under subscriber tier)
     for dep in census.dependents:
         rr_dep = RowResult(
             inv=None, inv_name="", plan="", tier="",
             status="", inv_premium=None, renewal_premium=None, match_pct=None,
-            match_text="", result=f"Dependent - covered under subscriber {dep.coverage or 'medical'} tier",
+            match_text="", result=(f"Dependent - covered under subscriber {dep.coverage or 'medical'} tier" if have_invoice else ""),
             result_red=False, notes=list(dep.notes)
         )
         results[id(dep)] = rr_dep
@@ -974,7 +1139,7 @@ def run_comparison(census: Census, invs: list[InvoiceRecord], renewal: Optional[
 
     for d in census.dependents:
         rr_dep = RowResult(notes=list(d.notes))
-        rr_dep.result = "Dependent"
+        rr_dep.result = "Dependent" if have_invoice else ""
         results[id(d)] = rr_dep
 
     # Renewal rates for plan tables (only when renewal is required and provided)

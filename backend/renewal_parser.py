@@ -249,6 +249,104 @@ def _parse_composite_renewal_blocks(text: str) -> tuple[dict, dict, dict[str, st
     return ren_rates, cur_rates, plan_map, plan_names
 
 
+_TIER_CUR_REN_HDR_RE = re.compile(
+    r"\btier\b.*\bcurrent\b.*\b(?:renewal|proposed|new)\b|\btier\b.*\b(?:renewal|proposed|new)\b.*\bcurrent\b",
+    re.I,
+)
+_TIER_CUR_REN_ROW_RE = re.compile(
+    r"^\s*(Employee\s+Only|Employee\s*\+\s*Spouse|Emp\s*\+\s*Spouse|EE\s*\+\s*Spouse|"
+    r"Employee\s*\+\s*Child(?:\(ren\)|ren)?|Emp\s*\+\s*Child(?:\(ren\)|ren)?|EE\s*\+\s*Child(?:\(ren\)|ren)?|"
+    r"Employee\s*\+\s*Family|Emp\s*\+\s*Family|EE\s*\+\s*Family|Family|Employee|EE|ES|EC|EF|FAM)\b",
+    re.I,
+)
+_TIER_CUR_REN_NOISE_RE = re.compile(
+    r"^(?:funding\s+details|costs?\s+are\s+displayed|individual\s+stop\s+loss|aggregate\s+stop\s+loss|"
+    r"monthly\s+cost|annual\s+cost|total\b|pepm\b|table\s+\d+|page\s+\d+|additional\s+details|"
+    r"admin\s+broker|fixed\s+claims|tier\b|---)",
+    re.I,
+)
+_TIER_CUR_REN_NON_MED_RE = re.compile(r"\b(dental|vision|life|ad&?d|std|ltd|disability|accident|critical)\b", re.I)
+
+
+def _parse_tier_current_renewal_tables(text: str) -> tuple[dict, dict]:
+    """Deterministically extract tabular 'Tier [Subs] Current Renewal' medical rate summary blocks
+    from carrier proposals and renewals (e.g. 'HSA 6000 / Tier Subs Current Renewal / Employee 50 $300.00 $330.00').
+
+    Returns ``(renewal_rates, current_rates)`` keyed by ``(plan_name, canonical_tier)``.
+    """
+    ren_rates: dict[tuple[str, str], float] = {}
+    cur_rates: dict[tuple[str, str], float] = {}
+    amt_re = re.compile(r"\$\s*([0-9,]+\.[0-9]{2})")
+    lines = (text or "").splitlines()
+
+    i = 0
+    while i < len(lines):
+        ln = clean(lines[i])
+        if not ln or not _TIER_CUR_REN_HDR_RE.search(ln):
+            i += 1
+            continue
+        low_hdr = ln.lower()
+        cur_pos = low_hdr.find("current")
+        ren_m = re.search(r"\b(?:renewal|proposed|new)\b", low_hdr)
+        ren_pos = ren_m.start() if ren_m else cur_pos + 1
+        cur_first = cur_pos < ren_pos
+
+        # Look back up to 6 lines for the plan title (prefer non-network medical plan heading)
+        plan_name = ""
+        fallback_plan = ""
+        for back in range(1, min(7, i + 1)):
+            cand = clean(lines[i - back])
+            if not cand or "$" in cand or "%" in cand or len(cand) > 80:
+                continue
+            if _TIER_CUR_REN_NOISE_RE.match(cand):
+                continue
+            if _TIER_CUR_REN_NON_MED_RE.search(cand):
+                plan_name = "__NON_MED__"
+                break
+            if re.search(r"\bnetwork\s*$", cand, re.I) and not re.search(r"\b(hsa|ppo|hmo|hdhp|epo|pos|plan|gold|silver|bronze|platinum|\d{3,4})\b", cand, re.I):
+                if not fallback_plan:
+                    fallback_plan = cand
+                continue
+            plan_name = cand
+            break
+        if plan_name == "__NON_MED__":
+            i += 1
+            continue
+        if not plan_name:
+            plan_name = fallback_plan or "Medical Plan"
+
+        j = i + 1
+        parsed_any = False
+        non_tier_streak = 0
+        while j < len(lines):
+            row_ln = clean(lines[j])
+            if not row_ln:
+                j += 1
+                continue
+            if re.match(r"^(?:monthly\s+cost|annual\s+cost|total\b|additional\s+details|---\s*\[page)", row_ln, re.I):
+                break
+            m_t = _TIER_CUR_REN_ROW_RE.match(row_ln)
+            if m_t:
+                tier_std = std_coverage(m_t.group(1))
+                amts = [to_money(a) for a in amt_re.findall(row_ln)]
+                amts = [a for a in amts if a is not None and a > 0]
+                if tier_std in _TIERS and len(amts) >= 2:
+                    c_amt, r_amt = (amts[0], amts[1]) if cur_first else (amts[1], amts[0])
+                    cur_rates.setdefault((plan_name, tier_std), c_amt)
+                    ren_rates.setdefault((plan_name, tier_std), r_amt)
+                    parsed_any = True
+                    non_tier_streak = 0
+                j += 1
+                continue
+            non_tier_streak += 1
+            if (parsed_any and non_tier_streak >= 2) or non_tier_streak >= 4:
+                break
+            j += 1
+        i = j if parsed_any else i + 1
+
+    return ren_rates, cur_rates
+
+
 def _parse_peo_health_employee_roster(doc: RawDoc) -> tuple[dict, dict[str, str], dict, dict, Optional[date]]:
     """Deterministically extract PEO Renewal 'Health Employee Roster' tables (e.g. Helpside)
     that list each currently enrolled employee's current plan/premium alongside renewal plan/premium.
@@ -595,6 +693,19 @@ def parse_renewal(doc: RawDoc) -> RenewalDoc:
             has_structured_composite = True
             log.info("Extracted %d composite renewal rate(s) and %d current rate(s) across %d plan(s) from %s",
                      len(comp_ren), len(comp_cur), len({p for p, _ in comp_ren}), doc.name)
+
+        if not rd.current_rates:
+            tbl_ren, tbl_cur = _parse_tier_current_renewal_tables(doc.text)
+            if tbl_cur:
+                for k_c, v_c in tbl_cur.items():
+                    rd.current_rates.setdefault(k_c, v_c)
+                for k_r, v_r in tbl_ren.items():
+                    rd.rates.setdefault(k_r, v_r)
+                has_structured_composite = True
+                log.info(
+                    "Extracted %d tabular current rate(s) and %d renewal rate(s) across %d plan(s) from %s",
+                    len(tbl_cur), len(tbl_ren), len({p for p, _ in tbl_cur}), doc.name,
+                )
 
     # 0. Deterministic Side-by-Side Renewal Workbook Parser (Section 13 & 19: Cost Analysis / Multi-Plan CURRENT vs RENEWAL)
     if not rd.rates and doc.tables:

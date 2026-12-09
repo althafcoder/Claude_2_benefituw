@@ -63,6 +63,7 @@ class _State:
     pt_defining_files: set = field(default_factory=set)
     has_spreadsheet_employees: bool = False
     current_doc_ext: str = ""
+    table_name_order_votes: dict = field(default_factory=dict)  # (file, table) -> {"reversed": int, "normal": int}
 
 
 def _next_record_id(st: _State) -> str:
@@ -523,7 +524,7 @@ _DISCLAIMER_WORDS = re.compile(
 )
 
 _JUNK_NAME_WORDS = {"required", "optional", "first", "firstname", "first name", "ee", "sp", "ch",
-                    "see", "separately", "attached", "document", "none", "notes", "note", "n/a", "na",
+                    "separately", "attached", "document", "none", "notes", "note", "n/a", "na",
                     "last", "lastname", "last name", "name", "row labels", "number of employees",
                     "grand total", "sum of annual pay", "sum of pay", "row label",
                     "legal first name", "legal last name", "employee", "spouse", "child", "dependent",
@@ -647,6 +648,50 @@ def _register_employee(
             _resolve_person_gender(existing)
         if p.coverage_associations:
             existing.coverage_associations.extend(p.coverage_associations)
+        # Explicit separate First Name + Last Name columns ALWAYS outrank a single combined
+        # 'Employee Name' column guess (fixes comma-less 'LAST FIRST [MIDDLE]' rosters).
+        if getattr(existing, "_from_combined_name", False) and not getattr(p, "_from_combined_name", False) and p.first and p.last:
+            orig_key = getattr(existing, "_source_table_key", None)
+            if orig_key:
+                votes = st.table_name_order_votes.setdefault(orig_key, {"reversed": 0, "normal": 0})
+                orig_raw = clean(getattr(existing, "_orig_full_name", "") or "")
+                orig_toks = [re.sub(r"[^a-z]", "", t.lower()) for t in orig_raw.split() if re.sub(r"[^a-z]", "", t.lower())]
+                p_last_toks = [re.sub(r"[^a-z]", "", t.lower()) for t in clean(p.last).split() if re.sub(r"[^a-z]", "", t.lower())]
+                p_first_toks = [re.sub(r"[^a-z]", "", t.lower()) for t in clean(p.first).split() if re.sub(r"[^a-z]", "", t.lower())]
+                if orig_toks and p_last_toks and orig_toks[0] == p_last_toks[0] and (not p_first_toks or orig_toks[0] != p_first_toks[0]):
+                    votes["reversed"] += 1
+                else:
+                    votes["normal"] += 1
+            existing.first = p.first
+            existing.last = p.last
+            if p.middle_name:
+                existing.middle_name = p.middle_name
+            existing._from_combined_name = False
+            new_nk = name_key(existing.first, existing.last)
+            if new_nk:
+                st.by_name.setdefault(new_nk, [])
+                if existing not in st.by_name[new_nk]:
+                    st.by_name[new_nk].append(existing)
+                if existing.dob:
+                    st.by_nd[(new_nk, existing.dob)] = existing
+
+        # When an explicit elected medical row merges into an employee who previously only had
+        # unelected/waived offer rows, let the active elected coverage/plan/premium win cleanly.
+        if (
+            p.coverage in ("EE", "ES", "EC", "FAM", "EF", "COUPLE")
+            and p.plan
+            and (not existing.coverage or existing.coverage in ("WO", "NE", "WP", "RC"))
+        ):
+            existing.coverage = p.coverage
+            existing.plan = p.plan
+            if p.premium is not None:
+                existing.premium = p.premium
+            existing.waive_reason = ""
+            existing.notes = [
+                (nt, nr) for nt, nr in (existing.notes or [])
+                if "medical coverage termination" not in str(nt).lower()
+            ]
+
         _fill(existing, first=p.first, last=p.last, preferred_first=p.preferred_first,
               middle_name=p.middle_name, aliases=p.aliases, gender=p.gender, dob=p.dob, zip=p.zip,
               coverage=p.coverage, cobra=p.cobra, plan=p.plan, premium=p.premium,
@@ -755,7 +800,7 @@ def _infer_table_benefit_lines(body_df: pd.DataFrame, hdr: Header, st: _State) -
         r = _Row(hdr, series)
         pt_val = r.t("plan_type") if "plan_type" in cols else (r.t("plan_category") if "plan_category" in cols else "")
         p_val = r.t("plan") if "plan" in cols else ""
-        if p_val:
+        if p_val and not is_non_enrollment_plan_text(p_val) and p_val.strip().upper() not in ("NA", "N/A", "NONE", "WAIVED", "WAIVE", "DECLINE", "DECLINED", "OPT OUT"):
             if _is_non_medical(p_val, pt_val):
                 st.inferred_non_med_plans.add(p_val.strip().lower())
             elif pt_val and any(w in pt_val.lower() for w in ("medical", "health", "med")):
@@ -776,7 +821,11 @@ def _infer_table_benefit_lines(body_df: pd.DataFrame, hdr: Header, st: _State) -
     is_stacked = False
     # Enforce 1-Employee-1-Medical-Plan Invariant across co-occurring plans for the same employee
     for emp_key, pairs in emp_plans.items():
-        distinct_plans = {p for p, _ in pairs if p and p.upper() not in ("NA", "N/A", "NONE", "WAIVED")}
+        distinct_plans = {
+            p for p, _ in pairs
+            if p and not is_non_enrollment_plan_text(p)
+            and p.upper() not in ("NA", "N/A", "NONE", "WAIVED", "WAIVE", "DECLINE", "DECLINED", "OPT OUT")
+        }
         distinct_pts = {pt.lower() for _, pt in pairs if pt}
         if len(distinct_plans) > 1 or len(distinct_pts) > 1:
             is_stacked = True
@@ -851,9 +900,55 @@ def _parse_table(
     st.has_cov_col |= "coverage" in cols
     st.has_hire_col |= "hire_date" in cols
     dep_listing = any(k in cols for k in ("dep_first", "dep_last", "dep_full"))
+    # Detect HR-only 'Employee Dependents Report' PDFs (no coverage/plan/premium columns, often overprint bold text)
+    # when structured spreadsheet medical census & dependents are already parsed: skip polluting medical dependents.
+    _is_hr_dep_report_pdf = bool(
+        st.current_doc_ext == ".pdf"
+        and re.search(r"employee\s+dependents?\s+report", f"{doc.name} {(doc.text or '')[:800]}", re.I)
+        and not any(k in cols for k in ("coverage", "plan", "premium", "er_cost", "ee_cost"))
+    )
+    if _is_hr_dep_report_pdf and st.has_spreadsheet_employees and st.saw_dependent_source:
+        log.info("Skipping HR-only '%s' PDF table (structured spreadsheet medical dependents already parsed)", doc.name)
+        return True
+
+    # Detect multi-offer benefit census sheets where each employee has multiple offer rows
+    # (blank tier & blank premium on unelected/waived offers, populated tier + premium on the elected row).
+    # Works BOTH when deterministic mapping puts tiers in 'plan_type' AND when LLM/Blueprint already mapped them to 'coverage'.
+    is_multi_offer_sheet = False
+    body_df = body(df, hdr)
+    if "plan_type" in cols and not body_df.empty:
+        _pt_ci = cols["plan_type"]
+        _pt_vals = [clean(v) for v in body_df.iloc[:, _pt_ci].tolist() if not is_blank(v)] if _pt_ci < body_df.shape[1] else []
+        _tier_pt_hits = sum(1 for v in _pt_vals if std_coverage(v) in ("EE", "ES", "EC", "FAM", "EF"))
+        _cov_all_blank = True
+        if "coverage" in cols and cols["coverage"] < body_df.shape[1]:
+            _cov_all_blank = not any(not is_blank(v) for v in body_df.iloc[:, cols["coverage"]].tolist())
+        if _tier_pt_hits >= 2 and _cov_all_blank and _tier_pt_hits >= 0.5 * max(1, len(_pt_vals)):
+            is_multi_offer_sheet = True
+            cols["coverage"] = cols.pop("plan_type")
+            st.has_cov_col = True
+            log.info("Detected multi-offer benefit census sheet '%s' in %s (promoted Plan Type -> coverage; skipping unelected offer rows)", tname, doc.name)
+    if not is_multi_offer_sheet and "coverage" in cols and "plan" in cols and not body_df.empty:
+        _cov_ci = cols["coverage"]
+        _pl_ci = cols["plan"]
+        _id_ci = cols.get("sub_id")
+        if _cov_ci < body_df.shape[1] and _pl_ci < body_df.shape[1]:
+            _cov_col_vals = [clean(v) for v in body_df.iloc[:, _cov_ci].tolist()]
+            _pl_col_vals = [clean(v) for v in body_df.iloc[:, _pl_ci].tolist()]
+            _active_cov_cnt = sum(1 for v in _cov_col_vals if std_coverage(v) in ("EE", "ES", "EC", "FAM", "EF"))
+            _blank_cov_with_plan_cnt = sum(1 for c_v, p_v in zip(_cov_col_vals, _pl_col_vals) if not c_v and p_v)
+            _repeated_ids = False
+            if _id_ci is not None and _id_ci < body_df.shape[1]:
+                _id_vals = [clean(v) for v in body_df.iloc[:, _id_ci].tolist() if not is_blank(v)]
+                if _id_vals and len(_id_vals) >= len(set(_id_vals)) * 2:
+                    _repeated_ids = True
+            if _active_cov_cnt >= 2 and _blank_cov_with_plan_cnt >= 3 and _repeated_ids:
+                is_multi_offer_sheet = True
+                log.info("Detected multi-offer benefit census sheet '%s' in %s (coverage already mapped; skipping unelected offer rows)", tname, doc.name)
+
     # A table that carries plan / eligibility-class structure is a benefit-eligibility roster:
     # it enumerates the population the plan actually covers, so absence from it is meaningful.
-    is_roster = any(k in cols for k in ("eligibility_class", "plan", "plan_type"))
+    is_roster = any(k in cols for k in ("eligibility_class", "plan", "plan_type")) or is_multi_offer_sheet
     # Detect sheet-level Part-Time / Non-Benefits-Eligible tabs (e.g. "Active part time not Ben eligib" or Selection Criteria = "Type Class 'Part-Time'")
     _sel_crit_col = next((idx for idx, lab in enumerate(hdr.labels) if "selectioncriteria" in norm_key(lab)), None)
     _sheet_pt_re = re.compile(r"part[\s\-]*time|not\s+ben(?:efits?)?\s+elig", re.I)
@@ -861,7 +956,6 @@ def _parse_table(
     fname = doc.name
     last_emp: Optional[Person] = None
     used = False
-    body_df = body(df, hdr)
     is_stacked_multi_benefit = _infer_table_benefit_lines(body_df, hdr, st)
     med_col_indices = [
         idx for idx, lab in enumerate(hdr.labels)
@@ -916,6 +1010,26 @@ def _parse_table(
     )
     _PLACEHOLDER_SURNAMES = {"sample", "template", "example", "census", "placeholder", "dummy"}
 
+    # Detect explicit report/export as-of date from pre-header metadata rows or leading document text
+    # (used strictly to evaluate dedicated Coverage Termination Date columns without relying on today()).
+    _table_as_of_date: Optional[_dt.date] = None
+    if "coverage_end_date" in cols:
+        _as_of_re = re.compile(
+            r"(?:created\s+by\b[^\n]{0,80}?\bon\s+|"
+            r"(?:report|run|export|generated|printed|as\s+of|census)\s*(?:date|on)?\s*[:\-]?\s*)"
+            r"(\d{1,2}/\d{1,2}/\d{2,4}|\d{4}-\d{2}-\d{2}|[A-Za-z]{3,9}\.?\s+\d{1,2},?\s+\d{4})",
+            re.I,
+        )
+        _pre_lines: list[str] = []
+        for _pre_i in range(min(hdr.row_idx, len(df))):
+            _pre_vals = [clean(v) for v in df.iloc[_pre_i].tolist() if clean(v)]
+            if _pre_vals:
+                _pre_lines.append(" ".join(_pre_vals))
+        _pre_blob = "\n".join(_pre_lines) + "\n" + ((doc.text or "")[:2000])
+        _m_asof = _as_of_re.search(_pre_blob)
+        if _m_asof:
+            _table_as_of_date = parse_date(_m_asof.group(1))
+
     for _row_pos, (_, series) in enumerate(_body_rows):
         r = _Row(hdr, series)
         non_empty = [clean(v) for v in series.tolist() if clean(v)]
@@ -948,7 +1062,7 @@ def _parse_table(
             if _ln_chk in _PLACEHOLDER_SURNAMES and (not _pl_chk or re.fullmatch(r"plan\s*\d+", _pl_chk)):
                 continue
         joined = " ".join(v.lower() for v in non_empty)
-        if joined.startswith(("total", "totals", "grand total", "count", "subtotal")):
+        if joined.startswith(("total", "totals", "grand total", "count", "subtotal", "ztotal")):
             # If no subsequent row in this table has a valid DOB or gender, this is a trailing
             # Totals/footer section (e.g. summary counts + instructions below Totals): archive
             # trailing notes and stop parsing so prose lines are never ingested as employees.
@@ -1128,24 +1242,45 @@ def _parse_table(
                 continue
         rel_raw = r.t("relationship")
         rel = std_relationship(rel_raw) if "relationship" in cols else "EE"
+        # When primary relationship column is generic ('Dependent'), read secondary Relation Description ('SPOUSE'/'CHILD')
+        if "dep_relationship" in cols and (rel in ("?", "") or clean(rel_raw).lower() in ("dependent", "dep")):
+            dep_rel_raw = r.t("dep_relationship")
+            if dep_rel_raw:
+                dep_rel_std = std_relationship(dep_rel_raw)
+                if dep_rel_std in ("SP", "CH", "DP"):
+                    rel_raw = dep_rel_raw
+                    rel = dep_rel_std
         _rel_cov_typo = ""
+        _rel_worker_cat = ""
         if "relationship" in cols and rel_raw and not rel:
-            # Dynamic guard: if the client accidentally entered a coverage tier/status code
-            # (e.g. EC, ES, FAM, EF, WO, WP, NE, RC) in the Relationship column, treat the
-            # row as an Employee (EE) rather than coercing it into a Child (CH) dependent.
-            _rel_nk = norm_key(rel_raw)
-            _COVERAGE_CODES_IN_REL = {
-                "es", "ec", "fam", "ef", "wo", "wp", "ne", "rc",
-                "employeeonly", "employeespouse", "employeeandspouse", "employeeplusspouse",
-                "employeechild", "employeechildren", "employeeandchild", "employeeandchildren",
-                "employeepluschild", "employeepluschildren", "employeefamily", "employeefam",
-                "family", "waived", "waive", "waitingperiod", "noteligible", "refused",
-            }
-            if _rel_nk in _COVERAGE_CODES_IN_REL:
+            # Dynamic guard: if the client or LLM Blueprint mapped a FT/PT column (e.g. 'Member Type'
+            # holding 'Full Time' / 'Part Time') to 'relationship', treat the row as Employee (EE)
+            # and forward the value to worker_category rather than coercing it into an unassigned dependent.
+            if re.match(
+                r"^(?:full[\s\-]*time|part[\s\-]*time|ft|pt|hourly|salaried|salary|"
+                r"seasonal|temporary|temp|contractor|1099|intern|active|exempt|non[\s\-]*exempt)(?:\s*\(.*\))?$",
+                clean(rel_raw),
+                re.I,
+            ):
                 rel = "EE"
-                _rel_cov_typo = std_coverage(rel_raw)
+                _rel_worker_cat = clean(rel_raw)
             else:
-                rel = "?"            # present but unrecognised -> treated as a dependent w/o relationship
+                # Dynamic guard: if the client accidentally entered a coverage tier/status code
+                # (e.g. EC, ES, FAM, EF, WO, WP, NE, RC) in the Relationship column, treat the
+                # row as an Employee (EE) rather than coercing it into a Child (CH) dependent.
+                _rel_nk = norm_key(rel_raw)
+                _COVERAGE_CODES_IN_REL = {
+                    "es", "ec", "fam", "ef", "wo", "wp", "ne", "rc",
+                    "employeeonly", "employeespouse", "employeeandspouse", "employeeplusspouse",
+                    "employeechild", "employeechildren", "employeeandchild", "employeeandchildren",
+                    "employeepluschild", "employeepluschildren", "employeefamily", "employeefam",
+                    "family", "waived", "waive", "waitingperiod", "noteligible", "refused",
+                }
+                if _rel_nk in _COVERAGE_CODES_IN_REL:
+                    rel = "EE"
+                    _rel_cov_typo = std_coverage(rel_raw)
+                else:
+                    rel = "?"            # present but unrecognised -> treated as a dependent w/o relationship
         if "relationship" in cols and not rel_raw:
             rel = "EE"
 
@@ -1232,6 +1367,8 @@ def _parse_table(
                       "hire": r.g("hire_date"), "status": r.g("status"), "effective_date": None,
                       "salary": r.g("salary")}
             values.update(_eligibility_vals(r))
+            if _rel_worker_cat and not values.get("worker_category"):
+                values["worker_category"] = _rel_worker_cat
             _row_sel_crit = clean(series.iloc[_sel_crit_col]) if (_sel_crit_col is not None and _sel_crit_col < len(series)) else ""
             if (_sheet_is_pt or (_row_sel_crit and _sheet_pt_re.search(_row_sel_crit))) and not values.get("worker_category"):
                 values["worker_category"] = "PT"
@@ -1245,13 +1382,49 @@ def _parse_table(
             used = True
             continue
 
-        prem = r.g("premium")
-        if prem is None and ("ee_cost" in cols or "er_cost" in cols):
-            ee_c = to_money(r.g("ee_cost")) or 0.0
-            er_c = to_money(r.g("er_cost")) or 0.0
-            if ee_c > 0 or er_c > 0:
-                prem = round(ee_c + er_c, 2)
+        prem = to_money(r.g("premium")) if "premium" in cols else None
+        dep_prem_val = to_money(r.g("dep_premium")) if "dep_premium" in cols else None
+        ee_c = to_money(r.g("ee_cost")) or 0.0 if "ee_cost" in cols else 0.0
+        er_c = to_money(r.g("er_cost")) or 0.0 if "er_cost" in cols else 0.0
+        if prem is not None and dep_prem_val is not None and dep_prem_val > 0:
+            prem = round(prem + dep_prem_val, 2)
+        elif prem is None and (ee_c > 0 or er_c > 0):
+            prem = round(ee_c + er_c, 2)
+        elif prem is not None and (ee_c > 0 or er_c > 0) and (ee_c + er_c) > prem + 0.01:
+            # Employee-only premium column vs total ER+EE monthly contribution: prefer full tier total
+            prem = round(ee_c + er_c, 2)
         is_dep_row = rel in {"SP", "CH", "DP", "?"}
+        # On multi-offer benefit sheets, rows with blank elected tier AND no premium are unelected plan offers:
+        # preserve demographics & Waive Reason, but never lock in an unelected offered plan or mark active.
+        _is_unelected_offer = False
+        if is_multi_offer_sheet:
+            _row_elected_tier = std_coverage(r.g("coverage"))
+            if is_dep_row:
+                if _row_elected_tier not in ("EE", "ES", "EC", "FAM", "EF"):
+                    continue
+            elif _row_elected_tier not in ("EE", "ES", "EC", "FAM", "EF") and not (prem and prem > 0):
+                _is_unelected_offer = True
+        # Section 9 & 21: honor a dedicated Coverage Termination Date / Coverage End Date on medical rows
+        # when strictly prior to the census report/export as-of date.
+        # - Terminated dependent medical rows are skipped (not active covered dependents).
+        # - Terminated employee medical rows with an active tier leave coverage & plan blank
+        #   (Coverage Not Determined) with a confirmation note rather than counting as actively enrolled.
+        _cov_end_dt = parse_date(r.g("coverage_end_date")) if ("coverage_end_date" in cols and not is_non_med) else None
+        _is_terminated_med_cov = bool(
+            _cov_end_dt is not None
+            and _table_as_of_date is not None
+            and _cov_end_dt < _table_as_of_date
+            and not is_non_med
+        )
+        if _is_terminated_med_cov and is_dep_row:
+            continue
+        _row_cov_std_chk = std_coverage(r.g("coverage")) if "coverage" in cols else ""
+        _term_active_med_emp = bool(
+            _is_terminated_med_cov
+            and not is_dep_row
+            and _row_cov_std_chk in ("EE", "ES", "EC", "FAM", "EF")
+        )
+
         values = {"gender": r.t("gender"),
                   "gender_candidates": r.gender_candidates(is_dep=is_dep_row, demo_is_employee=not is_dep_row, source_file=fname),
                   "dob": r.g("dob"), "zip": r.g("zip"),
@@ -1259,14 +1432,17 @@ def _parse_table(
                   "address": r.t("address") if "address" in cols else "",
                   "preferred_first": r.t("preferred_first") if "preferred_first" in cols else "",
                   "middle_name": r.t("middle_name") if "middle_name" in cols else "",
-                  "coverage": r.g("coverage") if not is_non_med else "",
+                  "coverage": r.g("coverage") if (not is_non_med and not _is_unelected_offer and not _term_active_med_emp) else "",
                   "coverage_header": _col_label(r, "coverage"),
                   "cobra": r.g("cobra") if not is_non_med else "",
-                  "plan": r.g("plan") if not is_non_med else "",
-                  "premium": prem if not is_non_med else None,
+                  "plan": r.g("plan") if (not is_non_med and not _is_unelected_offer and not _term_active_med_emp) else "",
+                  "premium": prem if (not is_non_med and not _is_unelected_offer and not _term_active_med_emp) else None,
                   "hire": r.g("hire_date"), "status": r.g("status"),
-                  "effective_date": r.g("effective_date"), "salary": r.g("salary")}
+                  "effective_date": r.g("effective_date") if (not _is_unelected_offer and not _term_active_med_emp) else None,
+                  "salary": r.g("salary")}
         values.update(_eligibility_vals(r))
+        if _rel_worker_cat and not values.get("worker_category"):
+            values["worker_category"] = _rel_worker_cat
         _row_sel_crit = clean(series.iloc[_sel_crit_col]) if (_sel_crit_col is not None and _sel_crit_col < len(series)) else ""
         if (_sheet_is_pt or (_row_sel_crit and _sheet_pt_re.search(_row_sel_crit))) and not values.get("worker_category"):
             values["worker_category"] = "PT"
@@ -1299,6 +1475,9 @@ def _parse_table(
 
         # ---- employee row
         p = Person("EE", first, last, source=fname, sub_id=r.t("sub_id"), rel_raw=rel_raw)
+        p._from_combined_name = bool("full_name" in cols and not ("first_name" in cols and "last_name" in cols))
+        p._source_table_key = (fname, tname)
+        p._orig_full_name = r.t("full_name") if "full_name" in cols else ""
         if _rel_cov_typo:
             if not values.get("coverage"):
                 values["coverage"] = _rel_cov_typo
@@ -1309,6 +1488,11 @@ def _parse_table(
         if _promoted_from_dep_tag:
             p.note(
                 f"Census Enrollee Type = '{_promoted_from_dep_tag}', but row carries employee Job Title/Salary - treated as Employee (EE); please confirm.",
+                red=False,
+            )
+        if _term_active_med_emp and _cov_end_dt is not None:
+            p.note(
+                f"Coverage Not Determined - census shows medical coverage termination {_cov_end_dt:%m/%d/%Y}",
                 red=False,
             )
         p.record_id = _next_record_id(st)
@@ -1332,7 +1516,12 @@ def _parse_table(
                     f"Superseded draft employee '{p.display}' ({fname}) had no demographics/coverage and was absent from the FINAL census."
                 )
                 continue
-        canon = _register_employee(p, fname, st, is_dep_listing=has_benefit_lines, tname=tname, is_non_med=is_non_med)
+        canon = _register_employee(
+            p, fname, st,
+            is_dep_listing=bool(has_benefit_lines or _is_unelected_offer or is_multi_offer_sheet or _term_active_med_emp),
+            tname=tname,
+            is_non_med=bool(is_non_med or _is_unelected_offer),
+        )
         canon.benefit_roster = canon.benefit_roster or is_roster
         last_emp = canon
         used = True
@@ -1671,6 +1860,8 @@ def refine_non_enrolled_statuses(census: Census, reference_date=None,
         has_blocker = False
         pos = clean(e.position_status)
         if pos and re.search(r"\b(terminat|inactive|separat|cobra)\b", pos, re.I):
+            has_blocker = True
+        if any("medical coverage termination" in str(nt).lower() for nt, _ in (e.notes or [])):
             has_blocker = True
         exp_code, exp_reason = detect_explicit_non_enrollment(
             raw_plan=getattr(e, "plan", ""),
@@ -2329,11 +2520,20 @@ def _link_dependents(st: _State, effective_date=None) -> None:
         emp_cand_list = cand_deps_by_emp.setdefault(id(emp), [])
         dup = None
         for d in emp_cand_list:
+            p_valid_fn = bool(p.first and is_valid_person_name(p.first))
+            d_valid_fn = bool(d.first and is_valid_person_name(d.first))
+            same_role = (d.role == p.role)
+            if not p_valid_fn or not d_valid_fn:
+                # Unnamed / placeholder-first-name dependents (e.g. "(name not provided)") under the same
+                # subscriber are distinct people unless they match on BOTH role and exact DOB.
+                if same_role and d.dob and p.dob and d.dob == p.dob and d.last.lower() == p.last.lower():
+                    dup = d
+                    break
+                continue
             p_first_primary = p.first.split()[0].lower() if p.first else ""
             d_first_primary = d.first.split()[0].lower() if d.first else ""
             same_name = (name_key(d.first, d.last) == dk or (
                 p_first_primary and p_first_primary == d_first_primary and d.last.lower() == p.last.lower()))
-            same_role = (d.role == p.role)
             if same_name and (d.dob == p.dob or not d.dob or not p.dob or same_role):
                 dup = d
                 break
@@ -3168,6 +3368,35 @@ def build_census(
                             final_census_emp_keys.add(name_key(_fe.first, _fe.last))
         else:
             log.warning("No census table recognised in %s", doc.name)
+
+    # Dynamic table-wide LAST FIRST [MIDDLE] name-order correction:
+    # If cross-file merges against explicit First Name / Last Name sheets prove a single-column
+    # 'Employee Name' table is ordered 'LAST FIRST [MIDDLE]' (>=70% reversed across >=3 matches),
+    # flip the remaining unmatched rows from that same table automatically.
+    for _tkey, _votes in (st.table_name_order_votes or {}).items():
+        _rev = _votes.get("reversed", 0)
+        _tot_v = _rev + _votes.get("normal", 0)
+        if _rev >= 3 and _rev / max(1, _tot_v) >= 0.70:
+            _flipped = 0
+            for _emp in st.employees:
+                if getattr(_emp, "_from_combined_name", False) and getattr(_emp, "_source_table_key", None) == _tkey:
+                    _orig = clean(getattr(_emp, "_orig_full_name", "") or "")
+                    _toks = _orig.split()
+                    if len(_toks) >= 2 and "," not in _orig:
+                        _emp.last = _toks[0].title() if _toks[0].isupper() else _toks[0]
+                        _rest = " ".join(_toks[1:])
+                        _emp.first = _rest.title() if _rest.isupper() else _rest
+                        _emp._from_combined_name = False
+                        _nk_new = name_key(_emp.first, _emp.last)
+                        if _nk_new:
+                            st.by_name.setdefault(_nk_new, [])
+                            if _emp not in st.by_name[_nk_new]:
+                                st.by_name[_nk_new].append(_emp)
+                            if _emp.dob:
+                                st.by_nd[(_nk_new, _emp.dob)] = _emp
+                        _flipped += 1
+            if _flipped:
+                log.info("Auto-corrected %d comma-less 'LAST FIRST' name(s) in %s/%s using cross-file schema consensus (%d/%d reversed)", _flipped, _tkey[0], _tkey[1], _rev, _tot_v)
 
     from rules.s09_s21_status_precedence import deduplicate_employees_by_name_dob
     _merged_dups = deduplicate_employees_by_name_dob(st.employees, st.census.people)

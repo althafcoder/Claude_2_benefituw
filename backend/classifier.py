@@ -141,8 +141,14 @@ FIELD_ALIASES: dict[str, list[str]] = {
                "annualpay"],
     "effective_date": ["effective_date", "effectivedate", "effdate", "enrollmenteffectivedate", "enrollmenteffdate",
                        "coverageeffectivedate", "coverageeffdate", "benefiteffectivedate", "benefiteffdate",
-                       "enrollmentstartdate", "medicalcoverageeffectivedate", "medicaleffectivedate"],
+                       "enrollmentstartdate", "coveragestartdate", "medicalcoverageeffectivedate", "medicaleffectivedate"],
+    "coverage_end_date": ["coverageterminationdate", "coverageenddate", "benefitterminationdate",
+                          "benefitenddate", "enrollmentenddate", "enrollmentterminationdate",
+                          "medicalterminationdate", "medicalenddate", "planterminationdate",
+                          "planenddate", "covtermdate", "covenddate"],
     "txn_type": ["transactiontype", "chargetype", "adjustmenttype", "billingtype", "linetype", "activity"],
+    "dep_premium": ["dependentpremium", "deppremium", "dependentspremium"],
+    "dep_relationship": ["relationdescription", "dependentrelation", "dependentrelationshipdesc"],
     # explicit dependent columns (dependent listing files)
     "dep_first": ["dependentfirstname", "depfirstname", "dependentfirst", "depfirst", "dependentfname", "depfname",
                   "dependentlegalnamefirst", "dependentslegalnamefirst", "dependentlegalnamefirstname",
@@ -150,7 +156,7 @@ FIELD_ALIASES: dict[str, list[str]] = {
     "dep_last": ["dependentlastname", "deplastname", "dependentlast", "deplast", "dependentlname", "deplname",
                  "dependentlegalnamelast", "dependentslegalnamelast", "dependentlegalnamelastname",
                  "dependentslegalnamelastname", "dependentlegallastname", "dependentslegallastname"],
-    "dep_full": ["dependentname", "depname", "dependent", "dependentfullname", "dependentbeneficiaryname", "dependentbeneficiary", "depbeneficiaryname"],
+    "dep_full": ["dependentname", "depname", "dependent", "dependents", "dependentfullname", "dependentbeneficiaryname", "dependentbeneficiary", "depbeneficiaryname"],
     "dep_dob": ["dependentdob", "depdob", "dependentdateofbirth", "depdateofbirth", "dependentbirthdate", "dependentbeneficiarydateofbirth", "dependentbeneficiarydob", "depbeneficiarydob"],
     "dep_gender": ["dependentgender", "depgender", "dependentsex", "depsex", "dependentbeneficiarygender",
                    "depbeneficiarygender", "dependentbeneficiarysex", "depbeneficiarysex",
@@ -279,11 +285,11 @@ def detect_header(
             wide_cands.setdefault(slot_key, {}).setdefault(fld, []).append((idx, str(lab)))
             continue
         # specific (dep_/emp_) aliases win over generic ones
-        for canon in ("dep_first", "dep_last", "dep_dob", "dep_gender", "dep_full",
+        for canon in ("dep_first", "dep_last", "dep_dob", "dep_gender", "dep_full", "dep_relationship", "dep_premium",
                       "first_name", "last_name", "preferred_first", "middle_name",
                       "gender", "dob", "zip", "relationship", "coverage", "status",
                       "cobra", "plan_type", "plan", "carrier", "premium", "ee_cost", "er_cost",
-                      "hire_date", "effective_date", "txn_type", "sub_id", "full_name",
+                      "hire_date", "effective_date", "coverage_end_date", "txn_type", "sub_id", "full_name",
                       "eligibility_class", "worker_category", "position_status",
                       "waive_reason", "job_title", "salary",
                       "emp_first", "emp_last", "emp_full", "address", "city", "state"):
@@ -338,6 +344,25 @@ def detect_header(
                         cols["premium"] = idx
                 break
 
+    # Value-verified fallback for generic 'Level' column holding medical coverage tiers
+    # (e.g. 'Employee Only', 'Employee + Spouse', 'Decline') without colliding with job levels.
+    if "coverage" not in cols and best_i + 1 < len(df):
+        from utils import std_coverage as _std_cov
+        for idx, lab in enumerate(labels):
+            if norm_key(lab) == "level" and idx not in cols.values():
+                _lvl_vals = [
+                    clean(df.iloc[r_i, idx])
+                    for r_i in range(best_i + 1, min(len(df), best_i + 40))
+                    if idx < df.shape[1] and not pd.isna(df.iloc[r_i, idx]) and clean(df.iloc[r_i, idx])
+                ]
+                _tier_hits = sum(
+                    1 for v in _lvl_vals
+                    if _std_cov(v) in ("EE", "ES", "EC", "FAM", "EF", "WO", "WP", "NE", "RC")
+                )
+                if _lvl_vals and _tier_hits >= max(2, int(len(_lvl_vals) * 0.5)):
+                    cols["coverage"] = idx
+                    break
+
     # Handle repeated unnumbered dependent column blocks (e.g., Benefits Enrollment report with 5 wide dependent slots)
     dep_anchors = [idx for idx, _ in (cand_cols.get("dep_last") or cand_cols.get("dep_first") or [])]
     if len(dep_anchors) > 1 and ("full_name" in cols or "first_name" in cols):
@@ -386,6 +411,35 @@ def detect_header(
         if sample_vals and tier_hits >= max(1, len(sample_vals) // 2):
             cols["coverage"] = c_pt
             cols.pop("plan_type", None)
+
+    # Value-verified semantic guard: if a column mapped to 'relationship' (e.g. 'Member Type')
+    # actually contains FT/PT employment-category terms ('Full Time', 'Part Time', 'FT', 'PT', etc.)
+    # with NO relationship terms ('Spouse', 'Child', 'Dependent', 'EE', 'SP', 'CH'), remap it to
+    # 'worker_category' so FT employees are never misclassified as unassigned dependents.
+    if "relationship" in cols and best_i + 1 < len(df):
+        from utils import std_relationship
+        c_rel = cols["relationship"]
+        rel_samples = [
+            clean(v)
+            for v in df.iloc[best_i + 1: min(best_i + 40, len(df)), c_rel].tolist()
+            if clean(v)
+        ]
+        _emp_cat_re = re.compile(
+            r"^(?:full[\s\-]*time|part[\s\-]*time|ft|pt|hourly|salaried|salary|"
+            r"seasonal|temporary|temp|contractor|1099|intern|active|terminated|inactive|"
+            r"exempt|non[\s\-]*exempt|w[\-\s]*2)(?:\s*\(.*\))?$",
+            re.I,
+        )
+        rel_hits = sum(1 for v in rel_samples if std_relationship(v) in ("EE", "SP", "CH", "DP"))
+        emp_cat_hits = sum(1 for v in rel_samples if _emp_cat_re.match(v))
+        if rel_samples and rel_hits == 0 and emp_cat_hits >= max(1, int(len(rel_samples) * 0.5)):
+            cols.pop("relationship", None)
+            if "worker_category" not in cols:
+                cols["worker_category"] = c_rel
+            log.info(
+                "Remapped '%s' from relationship -> worker_category (values are employment categories, e.g. %s)",
+                labels[c_rel], rel_samples[:3],
+            )
 
     # Section 19 guard: also reject salary rate columns if it was the first 'premium' column mapped.
     if "premium" in cols:
@@ -484,7 +538,7 @@ ROLE_FILENAME = [
     ("deliverable", r"(- marsh census|- sbu census|marsh_census_|sbu_census_|rapt_census_)"),
     ("claims", r"(claims?|large[_\-\s]*claim)"),
     ("payroll", r"(payroll|wage|earnings|(?:^|[_\-\s])schedule[_\-\s]*a\b)"),
-    ("invoice", r"(invoice|inv[_\-\s]|billing|bill[_\-\s]|statement|premium\s*bill)"),
+    ("invoice", r"(invoice|inv[_\-\s]|billing|bill[_\-\s]|statement|premium\s*bill|deduction[_\-\s]*register)"),
     ("renewal", r"(renewal|renew|rate\s*(sheet|pass|card)|proposal|\bmar[_\-\s]*report|medical[_\-\s]*allocation|financial[_\-\s]*stewardship|schedule[_\-\s]*b\b)"),
     ("ghq", r"(ghq|group\s*health\s*questionn?aire|questionn?aire)"),
     ("rfp", r"(rfp|request\s*for\s*proposal|mail|email|submission|inbox|application)"),
@@ -498,7 +552,8 @@ ROLE_CONTENT = {
                 r"earnings", r"\bcheck ?#", r"file ?#"],
     "invoice": [r"amount due", r"billing period", r"total (premium|due)", r"statement date",
                 r"medical insurance", r"premium", r"benefits?\s+billing\s+report",
-                r"benefit\s+plan\s+description", r"amount\s+billed"],
+                r"benefit\s+plan\s+description", r"amount\s+billed",
+                r"deduction\s+register", r"monthly\s+prem\s+ee"],
     "renewal": [r"renewal", r"renewing", r"new rates?", r"rate (sheet|schedule)", r"proposed rates?",
                 r"medical allocation report", r"financial stewardship report", r"new monthly.*alloc",
                 r"renewal\s+at\s+a\s+glance", r"health\s+renewal", r"health\s+employee\s+roster",
@@ -521,7 +576,8 @@ _WAGE_CONTENT = re.compile(
 # Genuine benefit-invoice signals: medical plan premium lines.
 _BENEFIT_CONTENT = re.compile(
     r"(medical\s*insurance|total\s*premium|premium\s*amount|monthly\s*premium|"
-    r"employee\s+details|provider\s+plan|coverage\s+type|plan\s+premium)", re.I)
+    r"employee\s+details|provider\s+plan|coverage\s+type|plan\s+premium|"
+    r"deduction\s+register\s+detail|monthly\s+prem\s+ee|prem\s+ee\s+prem\s+er)", re.I)
 
 
 def is_wage_document(doc: RawDoc) -> bool:

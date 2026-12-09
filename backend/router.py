@@ -31,7 +31,7 @@ from typing import Optional
 import census_config as C
 from models import Census, Findings, InvoiceDoc, InvoiceRecord, Person, Prospect, RowResult
 from readers import RawDoc
-from utils import is_valid_person_name
+from utils import clean, is_valid_person_name
 
 log = logging.getLogger("census.router")
 
@@ -417,15 +417,22 @@ def check_renewal_required(
 
 def check_claims_required(prospect: Prospect, enrolled_medical_count: int, docs: list[RawDoc] | None = None) -> tuple[bool, str]:
     """Claims documents are required ONLY when funding is Self-Funded or Level-Funded AND enrolled EEs > 50."""
-    funding = (prospect.funding_type or "").lower()
+    funding = (prospect.funding_type or "").strip().lower()
+    if funding in ("unknown", "not specified", "n/a", "na", "none"):
+        funding = ""
     if not funding and docs:
         for d in docs:
-            t = (d.text or "")[:3000].lower()
-            if "level-funded" in t or "level funded" in t:
+            t = (d.text or "").lower()
+            if not t:
+                continue
+            if re.search(r"\blevel[\-\s]+funded\b", t):
                 funding = "level-funded"
                 break
-            if "self-funded" in t or "self funded" in t:
+            if re.search(r"\bself[\-\s]+funded\b|\baso\b", t):
                 funding = "self-funded"
+                break
+            if "stop loss" in t and ("claims funding" in t or "claim funding" in t or "administrative services agreement" in t):
+                funding = "level-funded"
                 break
 
     is_self_or_level = any(f in funding for f in ["self", "level", "aso"])
@@ -436,6 +443,88 @@ def check_claims_required(prospect: Prospect, enrolled_medical_count: int, docs:
         return True, f"Funding is {funding.title()} and enrolled employees ({enrolled_medical_count}) exceed 50."
 
     return False, f"Enrolled medical count ({enrolled_medical_count}) does not exceed 50."
+
+
+_MONTH_NAME_TO_NUM = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6,
+    "jul": 7, "july": 7, "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
+}
+_NUM_TO_MONTH_NAME = {
+    1: "January", 2: "February", 3: "March", 4: "April", 5: "May", 6: "June",
+    7: "July", 8: "August", 9: "September", 10: "October", 11: "November", 12: "December",
+}
+
+
+def _summarize_submitted_claims(docs: list[RawDoc] | None, roles: dict | None = None) -> tuple[int, str, str, bool]:
+    """Count distinct monthly claims periods and detect large-claimant reports across submitted claims files.
+
+    Returns ``(distinct_month_count, earliest_label, latest_label, has_large_claimant_report)``.
+    """
+    cand_docs: list[RawDoc] = []
+    seen_ids: set[int] = set()
+    for d in list((roles or {}).get("claims") or []) + list(docs or []):
+        if id(d) in seen_ids:
+            continue
+        name_low = (getattr(d, "name", "") or "").lower()
+        is_claims_role = bool(roles and d in (roles.get("claims") or []))
+        if is_claims_role or re.search(r"(?:claim|large[_\-\s]*claim|stop[_\-\s]*loss)", name_low):
+            seen_ids.add(id(d))
+            cand_docs.append(d)
+
+    months: set[tuple[int, int]] = set()
+    has_large = False
+    for d in cand_docs:
+        name_low = (getattr(d, "name", "") or "").lower()
+        txt = getattr(d, "text", "") or ""
+        if re.search(r"large[_\-\s]*claim|high[_\-\s]*claim|shock[_\-\s]*claim", name_low) or re.search(
+            r"\b(?:large|high)\s+claimants?\b", txt[:3000], re.I
+        ):
+            has_large = True
+        for t in (getattr(d, "tables", None) or []):
+            df = getattr(t, "df", None)
+            if df is None or df.empty:
+                continue
+            hdr = [clean(v).lower() for v in df.iloc[0].tolist()]
+            yr_col = next((i for i, h in enumerate(hdr) if h in ("year", "claim year", "plan year", "calendar year")), None)
+            mo_col = next((i for i, h in enumerate(hdr) if h in ("month", "claim month", "service month", "paid month", "incurred month")), None)
+            if yr_col is not None and mo_col is not None:
+                for _, row in df.iloc[1:].iterrows():
+                    ys = clean(row.iloc[yr_col])
+                    ms = clean(row.iloc[mo_col]).lower().rstrip(".")
+                    if re.fullmatch(r"20\d{2}", ys):
+                        m_num = _MONTH_NAME_TO_NUM.get(ms) or (int(ms) if re.fullmatch(r"\d{1,2}", ms) and 1 <= int(ms) <= 12 else None)
+                        if m_num:
+                            months.add((int(ys), m_num))
+            else:
+                for _, row in df.iterrows():
+                    for cell in row.tolist():
+                        cs = clean(cell)
+                        m_ym = re.fullmatch(r"(20\d{2})[-/](0?[1-9]|1[0-2])", cs)
+                        if m_ym:
+                            months.add((int(m_ym.group(1)), int(m_ym.group(2))))
+                        else:
+                            m_my = re.fullmatch(r"(0?[1-9]|1[0-2])/(20\d{2})", cs)
+                            if m_my:
+                                months.add((int(m_my.group(2)), int(m_my.group(1))))
+        # Text fallback for PDF monthly claims tables (e.g. 'December 2025' or '2025 December')
+        if not months and re.search(r"claims?.*by.*month|monthly\s+claims?|incurred\s+claims?|paid\s+claims?", f"{name_low} {txt[:2000]}", re.I):
+            for m1, y1 in re.findall(r"\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t|tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(20\d{2})\b", txt, re.I):
+                mn = _MONTH_NAME_TO_NUM.get(m1.lower())
+                if mn:
+                    months.add((int(y1), mn))
+            for y2, m2 in re.findall(r"\b(20\d{2})\s+(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t|tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\b", txt, re.I):
+                mn = _MONTH_NAME_TO_NUM.get(m2.lower())
+                if mn:
+                    months.add((int(y2), mn))
+
+    if not months:
+        return 0, "", "", has_large
+    ordered = sorted(months)
+    e_y, e_m = ordered[0]
+    l_y, l_m = ordered[-1]
+    return len(ordered), f"{_NUM_TO_MONTH_NAME[e_m]} {e_y}", f"{_NUM_TO_MONTH_NAME[l_m]} {l_y}", has_large
 
 
 def _extract_payroll_info(roles: dict | None, docs: list[RawDoc] | None) -> tuple[str, dict[tuple[str, str], float], str, set[tuple[str, str]]]:
@@ -998,9 +1087,21 @@ def build_missing_information_email_parts(
 
     # 6. Claims Documents Section (Include ONLY when required under Self/Level & >50 EEs rule)
     if claims_required:
-        sections.append(("Claims Documents", [
-            "Monthly claims reports and high-claimant information are required for self/level-funded group with over 50 enrolled employees."
-        ]))
+        _c_months, _c_start, _c_end, _c_has_large = _summarize_submitted_claims(all_docs, roles=roles)
+        if _c_months == 0:
+            sections.append(("Claims Documents", [
+                "24 months of monthly medical claims reports and large-claimant information are required for a self/level-funded group with over 50 enrolled employees."
+            ]))
+        elif _c_months < 24:
+            _rng = f" ({_c_start} - {_c_end})" if (_c_start and _c_end) else ""
+            _large_clause = "" if _c_has_large else " and large-claimant history"
+            sections.append(("Claims Documents", [
+                f"Submitted claims reports cover {_c_months} month(s){_rng}; 24 months of monthly medical claims{_large_clause} are required for a self/level-funded group with over 50 enrolled employees. Please provide the additional {24 - _c_months} month(s) of claims history."
+            ]))
+        elif not _c_has_large:
+            sections.append(("Claims Documents", [
+                "24 months of monthly claims were provided, but a large-claimant (high-claimant) report was not included. Please provide the large-claimant report for this self/level-funded group."
+            ]))
 
     # 7. Section 28 & 29 Deterministic Email Normalization & False-Positive Prevention Gate
     from rules.s28_s29_missing_email import (
