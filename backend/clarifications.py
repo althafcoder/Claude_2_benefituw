@@ -446,7 +446,7 @@ def gender_discrepancy_items(census: Any) -> list[ClarificationItem]:
 
 # ----------------------------------------- 6. invoice validity / recency -----
 _EMAIL_SENT_DATE_RE = re.compile(
-    r"Sent\s*:\s*(?:[A-Za-z]+,\s*)?([A-Za-z]+\s+\d{1,2},\s+20\d{2}|\d{1,2}/\d{1,2}/20\d{2,4})",
+    r"(?:Sent|Date|Received)\s*:\s*(?:[A-Za-z]{3,9},?\s+)?([A-Za-z]{3,9}\.?\s+\d{1,2},?\s+20\d{2}|\d{1,2}/\d{1,2}/20\d{2}|20\d{2}-\d{2}-\d{2})",
     re.I,
 )
 
@@ -494,6 +494,7 @@ def invoice_recency_items(
         if hasattr(inv_ref, "date") and callable(inv_ref.date):
             inv_ref = inv_ref.date()
         days_old = (ref_date - inv_ref).days
+        months_behind = (ref_date.year - inv_ref.year) * 12 + (ref_date.month - inv_ref.month)
         if days_old > 90:
             doc_dt_part = f"is dated {d_date:%m/%d/%Y} " if d_date else ""
             if p_start and p_end:
@@ -512,6 +513,19 @@ def invoice_recency_items(
                 "doc_date": f"{d_date:%m/%d/%Y}" if d_date else "",
                 "period_start": f"{p_start:%m/%d/%Y}" if p_start else "",
                 "period_end": f"{p_end:%m/%d/%Y}" if p_end else "",
+                "days_old": days_old,
+            }))
+        elif sent_date is not None and days_old > 31 and months_behind >= 2:
+            period_lbl = (p_start or inv_ref).strftime("%B %Y")
+            inv_name = getattr(inv_doc, "path", "") or "the submitted invoice"
+            text = (
+                f"Invoice Recency: The submitted medical invoice ({inv_name}) is for {period_lbl} "
+                f"({months_behind} months prior to the submission date). Please provide the most recent monthly medical invoice."
+            )
+            items.append(ClarificationItem("STALE_INVOICE", [], text, {
+                "invoice": inv_name,
+                "period": period_lbl,
+                "months_behind": months_behind,
                 "days_old": days_old,
             }))
     return items
@@ -673,6 +687,109 @@ def missing_sic_items(prospect: Any) -> list[ClarificationItem]:
     return [ClarificationItem("MISSING_SIC", [], text, {"company": p_comp})]
 
 
+def missing_fein_and_effective_date_items(
+    prospect: Any,
+    roles: Optional[dict] = None,
+    docs: Optional[Iterable[Any]] = None,
+) -> list[ClarificationItem]:
+    """Section 22 / 28 checks:
+    1. Flag missing FEIN when absent from both Prospect and all submitted GHQ/RFP/email documents.
+    2. Flag an Effective Date conflict when an Expected Close Date is strictly AFTER the stated
+       Proposed Effective Date (impossible timeline requiring confirmation).
+    """
+    from utils import clean, parse_date
+    if prospect is None:
+        return []
+    p_comp = clean(getattr(prospect, "company", "") or "")
+    items: list[ClarificationItem] = []
+
+    all_scan_docs = list(docs or [])
+    if roles:
+        for d_list in roles.values():
+            for d in d_list or []:
+                if d not in all_scan_docs:
+                    all_scan_docs.append(d)
+
+    # 1. Missing FEIN check (only when docs were supplied and no FEIN exists anywhere)
+    p_fein = clean(getattr(prospect, "fein", "") or "")
+    if not p_fein and p_comp and all_scan_docs:
+        _fein_re = re.compile(
+            r"\b(?:fein|federal\s*(?:employer\s*)?(?:tax\s*)?id|tax\s*id|ein)\b[^\n\d]{0,30}(\d{2}[-\s]?\d{7})\b",
+            re.I,
+        )
+        found_fein = False
+        for d in all_scan_docs:
+            txt = (getattr(d, "text", "") or "")[:15000]
+            if _fein_re.search(txt):
+                found_fein = True
+                break
+        if not found_fein:
+            items.append(ClarificationItem(
+                "MISSING_FEIN",
+                [],
+                f"Missing FEIN: The Federal Employer Identification Number (FEIN) for {p_comp} was not provided in the submission. Please provide the prospect's FEIN.",
+                {"company": p_comp},
+            ))
+
+    # 2. Effective Date vs Expected Close Date conflict (strictly when Expected Close Date > Proposed Effective Date)
+    eff_dt = getattr(prospect, "effective_date", None)
+    if hasattr(eff_dt, "date") and callable(eff_dt.date):
+        eff_dt = eff_dt.date()
+    if eff_dt is not None and all_scan_docs:
+        _close_re = re.compile(
+            r"expected\s+close\s+date\s*[:\-]?\s*(\d{1,2}/\d{1,2}/20\d{2}|20\d{2}-\d{2}-\d{2}|[A-Za-z]{3,9}\.?\s+\d{1,2},?\s+20\d{2})",
+            re.I,
+        )
+        for d in all_scan_docs:
+            m_cl = _close_re.search((getattr(d, "text", "") or "")[:10000])
+            if m_cl:
+                cl_dt = parse_date(m_cl.group(1))
+                if cl_dt and cl_dt > eff_dt:
+                    items.append(ClarificationItem(
+                        "EFFECTIVE_DATE_CONFLICT",
+                        [],
+                        f"Effective Date Conflict: The submission shows a proposed effective date of {eff_dt:%m/%d/%Y}, while the Expected Close Date is {cl_dt:%m/%d/%Y}. Please confirm the proposed effective date.",
+                        {"effective_date": f"{eff_dt:%m/%d/%Y}", "expected_close_date": f"{cl_dt:%m/%d/%Y}"},
+                    ))
+                    break
+
+    return items
+
+
+def identical_dependent_dob_items(census: Any) -> list[ClarificationItem]:
+    """Section 10 / 28 check: flag when two or more active dependents of the same subscriber
+    share an identical date of birth (twins vs. data-entry confirmation)."""
+    if not census:
+        return []
+    items: list[ClarificationItem] = []
+    for emp in (getattr(census, "employees", None) or []):
+        if not _is_reportable_employee(emp):
+            continue
+        by_dob: dict[Any, list[Any]] = {}
+        for dep in (getattr(emp, "dependents", None) or []):
+            if str(getattr(dep, "disposition", "") or "").startswith("EXCLUDE_"):
+                continue
+            d_dob = getattr(dep, "dob", None)
+            if d_dob is not None:
+                by_dob.setdefault(d_dob, []).append(dep)
+        for d_dob, group in by_dob.items():
+            if len(group) >= 2:
+                dep_names = [_display(d) for d in group]
+                dob_str = d_dob.strftime("%m/%d/%Y") if hasattr(d_dob, "strftime") else str(d_dob)
+                emp_disp = _display(emp)
+                text = (
+                    f"{_join_names(dep_names)} (dependents of {emp_disp}) share the same date of birth ({dob_str}). "
+                    f"Please confirm both dates of birth are accurate."
+                )
+                items.append(ClarificationItem(
+                    "IDENTICAL_DEPENDENT_DOB",
+                    dep_names,
+                    text,
+                    {"subscriber": emp_disp, "dependents": dep_names, "dob": dob_str},
+                ))
+    return items
+
+
 # ------------------------------------------------------------ aggregate -----
 def collect_clarifications(prospect: Any, census: Any, roles: Optional[dict] = None,
                            docs: Optional[Iterable[Any]] = None, invoice_records: Optional[Iterable[Any]] = None,
@@ -681,11 +798,13 @@ def collect_clarifications(prospect: Any, census: Any, roles: Optional[dict] = N
     items: list[ClarificationItem] = []
     for fn in (lambda: legal_entity_mismatch_items(prospect, roles, docs),
                lambda: missing_sic_items(prospect),
+               lambda: missing_fein_and_effective_date_items(prospect, roles, docs),
                lambda: unresolved_coverage_items(census),
                lambda: inferred_coverage_items(census),
                lambda: payroll_not_on_census_items(census, roles, docs, invoice_records, extra_payroll_names),
                lambda: headcount_items(prospect, census),
                lambda: dob_discrepancy_items(census, roles, docs, invoice_records),
+               lambda: identical_dependent_dob_items(census),
                lambda: gender_discrepancy_items(census),
                lambda: invoice_recency_items(selected_invoices, prospect, roles, docs)):
         try:
@@ -708,12 +827,24 @@ def missing_from_email(items: list[ClarificationItem], email_text: str) -> list[
             if "sic" not in low:
                 gaps.append(it.text)
             continue
+        if it.category == "MISSING_FEIN":
+            if "fein" not in low and "ein" not in low and "tax id" not in low:
+                gaps.append(it.text)
+            continue
+        if it.category == "EFFECTIVE_DATE_CONFLICT":
+            if "effective date" not in low:
+                gaps.append(it.text)
+            continue
         if it.category == "HEADCOUNT_MISMATCH":
             if "headcount" not in low:
                 gaps.append(it.text)
             continue
-        if it.category == "OUTDATED_INVOICE":
-            if "updated" not in low and "90 days" not in low and "invoice validity" not in low:
+        if it.category in ("OUTDATED_INVOICE", "STALE_INVOICE"):
+            if "updated" not in low and "90 days" not in low and "invoice validity" not in low and "invoice recency" not in low and "most recent" not in low:
+                gaps.append(it.text)
+            continue
+        if it.category == "IDENTICAL_DEPENDENT_DOB":
+            if not any(n.lower() in low for n in it.employees):
                 gaps.append(it.text)
             continue
         for n in it.employees:

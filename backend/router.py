@@ -1021,6 +1021,19 @@ def build_missing_information_email_parts(
                     comparison_items.append(f"Coverage tier mismatch for {who}: {detail}.")
                 elif ("eligibility conflict" in cat_low or "eligibility conflict" in det_low) and low_who not in conflict_handled:
                     comparison_items.append(f"Eligibility conflict for {who}: {detail}.")
+                elif "invalid dependent structure" in cat_low:
+                    if "no spouse listed" in det_low:
+                        comparison_items.append(
+                            f"{who}: {detail}. Please confirm whether a spouse is covered and provide the spouse's name, DOB, and gender."
+                        )
+                    elif "no child listed" in det_low:
+                        comparison_items.append(
+                            f"{who}: {detail}. Please confirm whether any children are covered and provide their details (or confirm Employee + Spouse tier)."
+                        )
+                    else:
+                        comparison_items.append(
+                            f"{who}: Tier does not match dependent structure ({detail}). Please confirm the covered dependents and coverage tier."
+                        )
 
     if comparison_items:
         sections.append(("Census vs. Invoice Comparison", comparison_items))

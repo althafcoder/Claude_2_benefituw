@@ -710,9 +710,6 @@ def write_census_sheet(ws, census: Census, prospect: Prospect, results: dict[int
         else:
             for col_idx in comp_cols.values():
                 _write_cell_safe(ws, r, col_idx, None)
-            if "result" in comp_cols and has_any_comparison:
-                res_cell = _write_cell_safe(ws, r, comp_cols["result"], "Dependent")
-                res_cell.font = _regular_font(base_font)
 
         if tracer:
             tracer.record_workbook_output(
@@ -729,7 +726,7 @@ def write_census_sheet(ws, census: Census, prospect: Prospect, results: dict[int
                 (rr.tier if rr else "") if p.role == "EE" else "",
                 (rr.inv_premium if rr else None) if p.role == "EE" else None,
                 (rr.renewal_premium if rr else None) if p.role == "EE" else None,
-                (rr.result if rr else "") if p.role == "EE" else ("Dependent" if has_any_comparison else ""),
+                (rr.result if rr else "") if p.role == "EE" else "",
             )
 
     # 6. Full thin borders over A20:Z(last_data_row), zero bold data cells, auto-fit, clear freeze panes
@@ -1707,9 +1704,6 @@ def write_marsh_sheet(ws, census: Census, prospect: Prospect, results: dict[int,
             c_dpl.number_format = "General"
             for col_idx in comp_cols.values():
                 _write_cell_safe(ws, r, col_idx, None)
-            if "result" in comp_cols and has_any_comparison:
-                res_cell = _write_cell_safe(ws, r, comp_cols["result"], "Dependent")
-                res_cell.font = _regular_font(base_font)
 
     # Clear any pre-populated unused row numbers in Col A below populated rows
     for r in range(row, max(ws.max_row + 1, C.MARSH_LAST_TEMPLATE_ROW + 1)):

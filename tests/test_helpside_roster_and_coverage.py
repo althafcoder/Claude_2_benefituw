@@ -756,6 +756,100 @@ def test_member_type_ft_pt_guard_unnamed_dependents_ztotal_and_cigna_level_funde
     assert sam.coverage == ""  # Coverage Not Determined, NOT fabricated WO
 
 
+def test_s16_fam_dependent_structure_blank_dep_col_o_and_email_checks(tmp_path):
+    """Verify generic S16 + Missing Information Email upgrades:
+    1. §17.3 FAM/EF with children-only (no spouse) or spouse-only (no child) sets
+       Comparison Result = 'Tier Does Not Match Dependent Structure' (red) and adds email bullet.
+    2. Marsh & RAPT dependent Col O stays blank even when have_invoice=True.
+    3. Stale invoice (2+ months prior to submission date) is flagged, while 1-month-prior current
+       invoice is NOT flagged.
+    4. Missing FEIN, Expected Close Date > Proposed Effective Date conflict, and identical
+       dependent DOBs (twins confirmation) are surfaced cleanly in the Missing Information Email.
+    """
+    from datetime import date
+    import openpyxl
+    import pandas as pd
+    import census_config as C
+    from census_builder import build_census, refine_non_enrolled_statuses
+    from comparator import run_comparison
+    from models import Findings, InvoiceDoc, InvoiceRecord, Prospect
+    from readers import RawDoc, RawTable
+    from router import build_missing_information_email_parts, determine_routing
+    from workbook_writer import write_marsh_sheet
+
+    rows = [
+        ["Employee Last Name", "Employee First Name", "Coverage Level", "Gender", "DOB", "Home Zip", "Job Title", "Healthcare", "Member Type"],
+        ["Alpha", "Mark", "F", "M", "08/27/1965", "29466", "Director", "HSA 3500", "Full Time"],
+        ["Alpha", "KidOne", None, "M", "01/24/2002", None, "Child", None, None],
+        ["Alpha", "KidTwo", None, "F", "01/24/2002", None, "Child", None, None],
+        ["Beta", "Alex", None, "F", "07/04/1979", "29418", "Staff", None, "Full Time"],
+    ]
+    c_doc = RawDoc(path=Path("Alpha_Census.xlsx"), ext=".xlsx", text="", tables=[RawTable(name="Census", df=pd.DataFrame(rows))])
+    census, meta = build_census([c_doc])
+    refine_non_enrolled_statuses(census)
+
+    invs = [
+        InvoiceRecord(first="Mark", last="Alpha", raw_name="Alpha, Mark", tier="FAM", plan="HSA 3500",
+                      raw_plan="HSA 3500", premium=1445.10, current_premium=1445.10, status="Active", source="inv.pdf")
+    ]
+    F = Findings()
+    results = run_comparison(census, invs, renewal=None, meta=meta, F=F, have_invoice=True, renewal_required=False)
+    mark = next(e for e in census.employees if e.display == "Mark Alpha")
+    alex = next(e for e in census.employees if e.display == "Alex Beta")
+
+    assert results[id(mark)].result == "Tier Does Not Match Dependent Structure"
+    assert results[id(mark)].result_red is True
+    assert results[id(alex)].result == "Coverage Not Determined"
+
+    # Marsh workbook: dependent Col O must be blank even when have_invoice=True
+    out_xlsx = tmp_path / "Alpha_Marsh_S16.xlsx"
+    prospect = Prospect(company="Alpha Therapy LLC", state="SC", effective_date=date(2027, 1, 1))
+    wb_m = openpyxl.load_workbook(C.MARSH_TEMPLATE_PATH)
+    write_marsh_sheet(wb_m["Group Info + Census"], census, prospect, results)
+    wb_m.save(out_xlsx)
+    wb_m.close()
+    wb = openpyxl.load_workbook(out_xlsx, data_only=True)
+    ws = wb["Group Info + Census"]
+    rows_out = {f"{ws.cell(r, 2).value} {ws.cell(r, 3).value}": r for r in range(14, ws.max_row + 1) if ws.cell(r, 2).value}
+    assert ws.cell(rows_out["Mark Alpha"], 15).value == "Tier Does Not Match Dependent Structure"
+    assert ws.cell(rows_out["KidOne Alpha"], 15).value is None
+    assert ws.cell(rows_out["KidTwo Alpha"], 15).value is None
+    wb.close()
+
+    # Email checks: stale Oct invoice vs Dec 8 submission, missing FEIN, Close 03/01/2027 > Eff 01/01/2027, twin DOBs, missing spouse
+    email_doc = RawDoc(
+        path=Path("Original_Email.pdf"), ext=".pdf",
+        text="Date: Tue, Dec 8, 2026\nCompany: Alpha Therapy LLC\nExpected Close Date: 03/01/2027\n",
+    )
+    oct_inv = InvoiceDoc(path="2026-10-Alpha.pdf", records=invs, period_start=date(2026, 10, 1), period_end=date(2026, 10, 31))
+    nov_inv = InvoiceDoc(path="2026-11-Alpha.pdf", records=invs, period_start=date(2026, 11, 1), period_end=date(2026, 11, 30))
+
+    routing = determine_routing(prospect)
+    _, secs_oct = build_missing_information_email_parts(
+        prospect=prospect, routing=routing, findings=F, census=census,
+        have_census=True, have_invoice=True, have_renewal=False,
+        renewal_required=False, claims_required=False, ghq_present=False, ghq_partial=False,
+        roles={"rfp": [email_doc]}, selected_invoices=[oct_inv], invoice_records=invs, results=results, docs=[email_doc],
+    )
+    comp_txt = "\n".join(dict(secs_oct).get("Census vs. Invoice Comparison", [])).lower()
+    assert "no spouse listed" in comp_txt
+    assert "share the same date of birth" in comp_txt and "01/24/2002" in comp_txt
+    assert "fein" in comp_txt
+    assert "effective date conflict" in comp_txt
+    assert "invoice recency" in comp_txt and "october 2026" in comp_txt
+
+    # November invoice submitted Dec 8 (only 1 month prior) -> NOT flagged as stale
+    _, secs_nov = build_missing_information_email_parts(
+        prospect=prospect, routing=routing, findings=F, census=census,
+        have_census=True, have_invoice=True, have_renewal=False,
+        renewal_required=False, claims_required=False, ghq_present=False, ghq_partial=False,
+        roles={"rfp": [email_doc]}, selected_invoices=[nov_inv], invoice_records=invs, results=results, docs=[email_doc],
+    )
+    comp_nov = "\n".join(dict(secs_nov).get("Census vs. Invoice Comparison", [])).lower()
+    assert "invoice recency" not in comp_nov
+
+
+
 
 
 

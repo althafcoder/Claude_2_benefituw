@@ -647,16 +647,29 @@ def run_comparison(census: Census, invs: list[InvoiceRecord], renewal: Optional[
             and not clean(getattr(e, "plan", ""))
         )
 
-        # ---- tier vs dependent structure (only when dependents were supplied at all and coverage wasn't solely inferred)
+        # ---- tier vs dependent structure (Section 17: only when dependents were supplied and coverage wasn't solely inferred)
+        _tier_struct_bad = False
         if cov in ACTIVE_TIERS and meta.get("saw_dependent_source") and not _inferred_no_cov_col:
             roles = [d.role for d in e.dependents]
-            bad = ((cov == "EE" and roles) or (cov == "ES" and (not ({"SP", "DP"} & set(roles)) or "CH" in roles)) or
-                   (cov == "EC" and ("CH" not in roles or ({"SP", "DP"} & set(roles)))) or (cov in ("FAM", "EF") and not roles))
+            _has_sp = bool({"SP", "DP"} & set(roles))
+            _has_ch = "CH" in roles
+            bad = (
+                (cov == "EE" and bool(roles))
+                or (cov == "ES" and (not _has_sp or _has_ch))
+                or (cov == "EC" and (not _has_ch or _has_sp))
+                or (cov in ("FAM", "EF") and (not _has_sp or not _has_ch))
+            )
             if bad:
+                _tier_struct_bad = True
+                if cov in ("FAM", "EF") and _has_ch and not _has_sp:
+                    _struct_detail = f"Coverage {cov} with {len(roles)} child(ren) and no spouse listed"
+                elif cov in ("FAM", "EF") and _has_sp and not _has_ch:
+                    _struct_detail = f"Coverage {cov} with spouse only and no child listed"
+                else:
+                    _struct_detail = f"Coverage {cov} with {len(roles)} dependent(s) ({'/'.join(roles) or 'none'})"
                 rr.notes.append(("Tier Does Not Match Dependent Structure", True))
                 cnt["coverage_mismatch"] += 1
-                exc("Invalid dependent structures", who,
-                    f"Coverage {cov} with {len(roles)} dependent(s) ({'/'.join(roles) or 'none'})")
+                exc("Invalid dependent structures", who, _struct_detail)
 
         j_sc = matches.get(i)
         inv = invs[j_sc[0]] if j_sc else None
@@ -857,8 +870,12 @@ def run_comparison(census: Census, invs: list[InvoiceRecord], renewal: Optional[
                     rr.notes.append((f"Name mismatch - census name differs from invoice subscriber; matched on plan/tier/coverage. Invoice Name: {inv.raw_name}", True))
                     F.notes.append(f"Name Mismatch for Review: Census employee '{e.display}' matched to invoice subscriber '{inv.raw_name}' based on plan and tier - verify identity.")
                 else:
-                    rr.result = "Match" if not issues else "Mismatch: " + "; ".join(issues)
-                    rr.result_red = red_issue
+                    if not issues and _tier_struct_bad:
+                        rr.result = "Tier Does Not Match Dependent Structure"
+                        rr.result_red = True
+                    else:
+                        rr.result = "Match" if not issues else "Mismatch: " + "; ".join(issues)
+                        rr.result_red = red_issue
 
             if cov not in NON_ENROLLED:
                 tier_for_renewal = (inv.tier if inv.tier in ACTIVE_TIERS else
@@ -967,7 +984,7 @@ def run_comparison(census: Census, invs: list[InvoiceRecord], renewal: Optional[
                     # Section 9 & 21: blank medical coverage status in source census + absent from invoice
                     # -> do not fabricate WO or Not On Invoice; request medical coverage status.
                     rr.status = "Not on invoice"
-                    rr.result = "Not Billed - Medical Coverage Status Not Provided"
+                    rr.result = "Coverage Not Determined"
                     rr.result_red = False
                     rr.plan, rr.tier, rr.inv_premium, rr.renewal_premium = None, None, None, None
                     rr.notes.append(("No medical election in census; status requested.", False))
