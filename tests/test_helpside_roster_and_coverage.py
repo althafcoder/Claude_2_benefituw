@@ -849,6 +849,113 @@ def test_s16_fam_dependent_structure_blank_dep_col_o_and_email_checks(tmp_path):
     assert "invoice recency" not in comp_nov
 
 
+def test_multifile_email_merge_dep_guard_strict_wp_retro_credit_and_wo_col_o(tmp_path):
+    """Verify 5 universal, format-agnostic upgrades (zero hardcoding):
+    1. Multi-file merge preserves Email from primary census even when a Dependent Census also lists the employee.
+    2. Supplemental Dependent-only spreadsheet does not inject stray unmatched 'Self' rows as extra employees
+       (logs confirmation note for email instead).
+    3. Strict §21 WP: without a documented waiting-period rule, only future hires (hire_date > ref_date)
+       get WP; already-hired employees stay Coverage Not Determined (never fabricated 30-day default).
+    4. Zero-current-month / net-credit-only invoice lines are excluded from active invoice-only rows;
+       PT employees on invoice get an email confirmation note.
+    5. Marsh Col O is blank on routine unbilled WO rows (while rr.result stays 'Expected - Not Enrolled'),
+       expired effective dates (< submission date) are flagged, and 3+ identical DOBs use 'all dates of birth'.
+    """
+    from datetime import date
+    import openpyxl
+    import pandas as pd
+    import census_config as C
+    from census_builder import build_census, refine_non_enrolled_statuses
+    from comparator import run_comparison
+    from models import Findings, InvoiceRecord, Prospect
+    from readers import RawDoc, RawTable
+    from router import build_missing_information_email_parts, determine_routing
+    from workbook_writer import write_marsh_sheet
+
+    # Primary census (6 FT + 1 PT, with Emails + Hire Dates + Waived)
+    pri_rows = [
+        ["First Name", "Last Name", "Email", "Dependent Type", "Zipcode", "Gender", "Date of Birth", "Employment Type", "Hire Date", "Medical Tier", "Medical Plan Name"],
+        ["Justin", "Alpha", "jalpha@example.com", "Self", "28205", "Male", "05/23/1987", "Full-time", "01/01/2020", "EF", "Gold 2500"],
+        ["Alex", "Beta", "abeta@example.com", "Self", "28205", "Female", "06/08/1993", "Full-time", "11/16/2026", None, None],   # Hired before 12/01 -> CND (NOT WP!)
+        ["Maira", "Gamma", "mgamma@example.com", "Self", "28205", "Female", "10/30/1993", "Full-time", "12/14/2026", None, None], # Future hire > 12/01 -> WP!
+        ["Taylor", "Delta", "tdelta@example.com", "Self", "28205", "Female", "04/27/1993", "Full-time", "07/21/2025", "WO", None],
+        ["Sam", "Epsilon", "seps@example.com", "Self", "28205", "Male", "02/02/1980", "Full-time", "01/01/2021", "WO", None],
+        ["Casey", "Zeta", "czeta@example.com", "Self", "28205", "Female", "02/04/1999", "Part-time", "01/22/2019", "EE", "HSA 8300"],
+    ]
+    # Supplemental Dependent Census (no hire_date/salary/coverage/plan; includes triplets + stray 'Self' Alisha Stray)
+    dep_rows = [
+        ["First Name", "Last Name", "Relationship", "DOB", "Zip Code", "Gender"],
+        ["Justin", "Alpha", "Employee", "05/23/1987", "28205", "Male"],
+        ["Spouse", "Alpha", "Spouse", "07/02/1987", "28205", "Female"],
+        ["TripOne", "Alpha", "Child", "12/11/2019", "28205", "Male"],
+        ["TripTwo", "Alpha", "Child", "12/11/2019", "28205", "Female"],
+        ["TripThree", "Alpha", "Child", "12/11/2019", "28205", "Female"],
+        ["Alisha", "Stray", "Self", "11/30/1992", "28097", "Female"],
+    ]
+    d_pri = RawDoc(path=Path("Copy of Health insurance.xlsx"), ext=".xlsx", text="", tables=[RawTable(name="Main", df=pd.DataFrame(pri_rows))])
+    d_dep = RawDoc(path=Path("Alpha Dependent Census.xlsx"), ext=".xlsx", text="", tables=[RawTable(name="Sheet1", df=pd.DataFrame(dep_rows))])
+
+    # Pass dependent doc FIRST to verify sort ordering + non-destructive merge regardless of input order
+    census, meta = build_census([d_dep, d_pri])
+    refine_non_enrolled_statuses(census, reference_date=date(2026, 12, 1), waiting_days=None, waiting_rule=None)
+
+    active_emps = [e for e in census.employees if not str(getattr(e, "disposition", "")).startswith("EXCLUDE_")]
+    by_name = {e.display: e for e in active_emps}
+    assert "Alisha Stray" not in by_name  # Stray Self-only row NOT injected as active/NE employee
+    assert any("Alisha Stray" in n and "Please confirm" in n for n in census.census_notes)
+    assert by_name["Justin Alpha"].raw_data.get("email") == "jalpha@example.com" or any(
+        "jalpha@example.com" in str(v) for v in (by_name["Justin Alpha"].raw_data.get("row") or {}).values()
+    )
+    assert by_name["Alex Beta"].coverage == ""      # Already hired 11/16/2026, no waiting rule -> CND
+    assert by_name["Maira Gamma"].coverage == "WP"  # Future hire 12/14/2026 > 12/01/2026 -> WP
+
+    # Invoice has Justin Alpha (active), Casey Zeta (PT billed), and Fantasia Credit ($0 current / -$335.05 net retro credit)
+    invs = [
+        InvoiceRecord(first="Justin", last="Alpha", raw_name="ALPHA, JUSTIN", tier="FAM", plan="Gold 2500",
+                      raw_plan="Gold 2500", premium=2000.0, current_premium=2000.0, total_amount=2000.0, status="Active", source="bill.pdf"),
+        InvoiceRecord(first="Casey", last="Zeta", raw_name="ZETA, CASEY", tier="EE", plan="HSA 8300",
+                      raw_plan="HSA 8300", premium=558.41, current_premium=558.41, total_amount=558.41, status="Active", source="bill.pdf"),
+        InvoiceRecord(first="Fantasia", last="Credit", raw_name="CREDIT, FANTASIA", tier="EE", plan="HSA 8300",
+                      raw_plan="HSA 8300", premium=0.0, current_premium=0.0, total_amount=-335.05, status="Active", source="bill.pdf"),
+    ]
+    F = Findings()
+    results = run_comparison(census, invs, renewal=None, meta=meta, F=F, have_invoice=True, renewal_required=False)
+
+    # Fantasia Credit must NOT be added as an invoice-only employee; Casey Zeta PT gets confirmation note
+    assert not any(p.invoice_only and p.last == "Credit" for p in census.people)
+    assert any("ZETA, CASEY" in n and "Please confirm" in n for n in F.notes)
+    # Internal rr.result preserved for WO, but Marsh Col O stays clean/blank
+    assert results[id(by_name["Taylor Delta"])].result == "Expected - Not Enrolled"
+    out_xlsx = tmp_path / "Alpha_Marsh_WO.xlsx"
+    prospect = Prospect(company="Alpha Dental", state="NC", effective_date=date(2026, 2, 1))
+    wb_m = openpyxl.load_workbook(C.MARSH_TEMPLATE_PATH)
+    write_marsh_sheet(wb_m["Group Info + Census"], census, prospect, results)
+    wb_m.save(out_xlsx)
+    wb_m.close()
+    wb = openpyxl.load_workbook(out_xlsx, data_only=True)
+    ws = wb["Group Info + Census"]
+    rows_out = {f"{ws.cell(r, 2).value} {ws.cell(r, 3).value}": r for r in range(14, ws.max_row + 1) if ws.cell(r, 2).value}
+    assert ws.cell(rows_out["Taylor Delta"], 15).value is None  # Routine unbilled WO Col O blank
+    wb.close()
+
+    # Email checks: triplets use 'all dates of birth', expired effective date (02/01/2026 < 12/09/2026), PT on invoice, Alisha Stray
+    email_doc = RawDoc(path=Path("Original_Email.pdf"), ext=".pdf", text="Date: Wed, Dec 9, 2026\nCompany: Alpha Dental\n")
+    routing = determine_routing(prospect)
+    _, secs = build_missing_information_email_parts(
+        prospect=prospect, routing=routing, findings=F, census=census,
+        have_census=True, have_invoice=True, have_renewal=False,
+        renewal_required=False, claims_required=False, ghq_present=False, ghq_partial=False,
+        roles={"rfp": [email_doc]}, selected_invoices=[], invoice_records=invs, results=results, docs=[email_doc],
+    )
+    comp_txt = "\n".join(dict(secs).get("Census vs. Invoice Comparison", [])).lower()
+    assert "all dates of birth are accurate" in comp_txt
+    assert "already passed" in comp_txt
+    assert "zeta, casey" in comp_txt
+    assert "alisha stray" in comp_txt
+    assert "credit, fantasia" not in comp_txt
+
+
+
 
 
 

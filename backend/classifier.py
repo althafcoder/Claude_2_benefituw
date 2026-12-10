@@ -124,7 +124,7 @@ FIELD_ALIASES: dict[str, list[str]] = {
                           "eligibilitygroup", "benefiteligroup", "medicaleligibilitygroup",
                           "medical1eligibilitygroup", "medicaleligibilityclass", "class", "benefitclass"],
     "worker_category": ["workercategory", "employeecategory", "employmentcategory", "employeetype",
-                        "employeetypes", "employeetypesfullorparttime", "employeetypefullorparttime",
+                        "employmenttype", "employeetypes", "employeetypesfullorparttime", "employeetypefullorparttime",
                         "fullorparttime", "employeestatuscategory", "workerstatus", "workertype", "ftpt",
                         "fulltimeparttime", "fulltimeorparttime", "fulltimeparttimedependentorcobra",
                         "ftorpt", "ftorptstatus", "employeeclassification", "classification"],

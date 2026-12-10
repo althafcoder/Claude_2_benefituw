@@ -1649,10 +1649,17 @@ def write_marsh_sheet(ws, census: Census, prospect: Prospect, results: dict[int,
                 if "inv_status" in comp_cols:
                     _write_cell_safe(ws, r, comp_cols["inv_status"], (rr.status or None) if has_actual_inv else None)
                 if "result" in comp_cols:
-                    res_cell = _write_cell_safe(ws, r, comp_cols["result"], rr.result or None)
-                    if rr.result == "Match":
+                    # Leave Marsh Col O clean/blank on routine unbilled WO/NE rows (while preserving
+                    # rr.result='Expected - Not Enrolled' internally for Learning Engine & audit rules).
+                    _disp_result = (
+                        None
+                        if (rr.result == "Expected - Not Enrolled" and rr.inv is None)
+                        else (rr.result or None)
+                    )
+                    res_cell = _write_cell_safe(ws, r, comp_cols["result"], _disp_result)
+                    if _disp_result == "Match":
                         res_cell.font = _regular_font(base_font, color=C.GREEN)
-                    elif rr.result in ("Eligibility Conflict", "Missing From Census", "Review - Name Mismatch", "Invoice Employee Not Found In Census") or rr.result_red:
+                    elif _disp_result in ("Eligibility Conflict", "Missing From Census", "Review - Name Mismatch", "Invoice Employee Not Found In Census") or rr.result_red:
                         res_cell.font = _regular_font(base_font, color=C.RED)
                 if "inv_plan" in comp_cols:
                     # Section 8.6 / 16.2A: Column Q is invoice-side plan ONLY (never Most Used Plan)

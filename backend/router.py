@@ -1050,8 +1050,8 @@ def build_missing_information_email_parts(
                                           selected_invoices=selected_invoices)
             existing_low = "\n".join(comparison_items).lower()
             clar_items = [c.text for c in clar if c.text and c.text.lower() not in existing_low]
+            seen_clar_low = {c.lower() for c in clar_items} | {c.lower() for c in comparison_items}
             if findings and getattr(findings, "notes", None):
-                seen_clar_low = {c.lower() for c in clar_items} | {c.lower() for c in comparison_items}
                 for fn_note in findings.notes:
                     fn_s = str(fn_note or "").strip()
                     if not fn_s or fn_s.lower() in seen_clar_low:
@@ -1059,6 +1059,14 @@ def build_missing_information_email_parts(
                     if any(k in fn_s.lower() for k in ("please confirm", "please provide", "please clarify", "conflict:")):
                         clar_items.append(fn_s)
                         seen_clar_low.add(fn_s.lower())
+            if getattr(census, "census_notes", None):
+                for cn_note in census.census_notes:
+                    cn_s = str(cn_note or "").strip()
+                    if not cn_s or cn_s.lower() in seen_clar_low:
+                        continue
+                    if "appears as an employee on" in cn_s.lower() and "please confirm" in cn_s.lower():
+                        clar_items.append(cn_s)
+                        seen_clar_low.add(cn_s.lower())
             if clar_items:
                 sections.append(("Census Clarification", clar_items))
         except Exception as _clar_err:  # never break email generation

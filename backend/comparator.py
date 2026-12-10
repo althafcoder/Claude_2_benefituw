@@ -1064,7 +1064,21 @@ def run_comparison(census: Census, invs: list[InvoiceRecord], renewal: Optional[
             if tuple(name_tokens(r.first, r.last)) in excluded_pt_keys:
                 F.notes.append(
                     f"Part-time excluded employee '{r.raw_name}' appears on {r.source or 'invoice'} "
-                    f"({r.plan or 'Medical'}); excluded from FT census per Section 9.1."
+                    f"({r.plan or 'Medical'}); excluded from FT census per Section 9.1. "
+                    f"Please confirm whether they are full-time and eligible for coverage."
+                )
+                continue
+            # Zero-current-month / retro-credit-only filter: on any carrier invoice, a subscriber whose
+            # current-month charge is <= $0 (e.g. terminated prior-month retro credit/partial adjustment)
+            # is not an active current-period invoice-only employee missing from census.
+            _cur_p = r.current_premium if getattr(r, "current_premium", None) is not None else r.premium
+            _tot_p = r.total_amount if getattr(r, "total_amount", None) is not None else r.premium
+            if (r.premium is not None and float(r.premium) <= 0.0) or (
+                _cur_p is not None and float(_cur_p) <= 0.0 and (_tot_p is None or float(_tot_p) <= 0.0)
+            ):
+                F.notes.append(
+                    f"Invoice subscriber '{r.raw_name}' has $0 current-month medical charge / net retro credit "
+                    f"(${float(_tot_p or 0.0):,.2f}) on {r.source or 'invoice'}; treated as non-material prior-period adjustment."
                 )
                 continue
             # If multi-division statement covers parent entity vs sub-entity (e.g. Surgery Center POSC vs Clinic POC),

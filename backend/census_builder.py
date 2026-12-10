@@ -699,6 +699,25 @@ def _register_employee(
               job_title=p.job_title, worker_category=p.worker_category,
               eligibility_class=p.eligibility_class, position_status=p.position_status,
               waive_reason=p.waive_reason)
+        # Non-destructively merge extra contact fields (email/phone) from raw_data across multi-file censuses
+        if isinstance(getattr(p, "raw_data", None), dict):
+            if not isinstance(getattr(existing, "raw_data", None), dict):
+                existing.raw_data = {}
+            for _rk in ("email", "employee_email", "work_email", "phone", "employee_phone"):
+                if not existing.raw_data.get(_rk) and p.raw_data.get(_rk):
+                    existing.raw_data[_rk] = p.raw_data[_rk]
+            # Also copy email/phone cells from p.raw_data["row"] if existing lacks an explicit email/phone
+            _p_row = p.raw_data.get("row")
+            if isinstance(_p_row, dict) and (not existing.raw_data.get("email") or not existing.raw_data.get("phone")):
+                for _ck, _cv in _p_row.items():
+                    _ck_l = str(_ck).strip().lower()
+                    _cv_s = clean(_cv)
+                    if not _cv_s:
+                        continue
+                    if not existing.raw_data.get("email") and "email" in _ck_l and "@" in _cv_s:
+                        existing.raw_data["email"] = _cv_s
+                    elif not existing.raw_data.get("phone") and "phone" in _ck_l and sum(ch.isdigit() for ch in _cv_s) >= 7:
+                        existing.raw_data["phone"] = _cv_s
         if not existing.salary and p.salary:
             existing.salary = p.salary
         if not existing.dob and p.dob:
@@ -1516,6 +1535,29 @@ def _parse_table(
                     f"Superseded draft employee '{p.display}' ({fname}) had no demographics/coverage and was absent from the FINAL census."
                 )
                 continue
+        # Supplemental dependent-only spreadsheet guard: when a secondary file is explicitly a
+        # dependent-only listing (lacks employee-roster columns like hire_date/salary/job_title/coverage/plan)
+        # and a primary employee census (>=2x employees) is already populated, do not inject stray
+        # unmatched 'Self'/'Employee' rows as active/NE census employees; log them for confirmation instead.
+        _is_supp_dep_only_table = bool(
+            st.has_spreadsheet_employees
+            and len(st.employees) >= 5
+            and re.search(r"dependent", fname or "", re.I)
+            and not re.search(r"employee", fname or "", re.I)
+            and not any(k in cols for k in ("hire_date", "salary", "job_title", "worker_category", "coverage", "plan", "eligibility_class"))
+        )
+        if _is_supp_dep_only_table and not _match_employee_by_name(st, p.first, p.last):
+            if p.first and p.last:
+                _supp_note = (
+                    f"{p.display} appears as an employee on {fname} but is not on the primary employee census. "
+                    f"Please confirm whether they are a current full-time employee and their medical coverage status."
+                )
+                if _supp_note not in st.census.census_notes:
+                    st.census.census_notes.append(_supp_note)
+                log.info("Skipped stray unmatched employee '%s' from supplemental dependent file %s", p.display, fname)
+            last_emp = p
+            used = True
+            continue
         canon = _register_employee(
             p, fname, st,
             is_dep_listing=bool(has_benefit_lines or _is_unelected_offer or is_multi_offer_sheet or _term_active_med_emp),
@@ -1818,21 +1860,30 @@ def refine_non_enrolled_statuses(census: Census, reference_date=None,
                 e.cobra = "N"
             continue
 
-        # 2) Waiting period: check hire date vs. proposed effective date / invoice reference date
+        # 2) Waiting period (Section 21): NEVER fabricate a 30-day default waiting period when no
+        # waiting-period rule is documented in the submission.
+        # - When a waiting-period rule IS documented -> evaluate hire_date + rule against ref_date / eff_date.
+        # - When NO waiting-period rule is documented -> only mark explicit future hires (hire_date > ref_date) as WP.
         hire = _as_date(e.hire_date)
         if hire:
-            eff_rule = rule or {"kind": "days", "days": 30}
-            end = _waiting_period_end(hire, eff_rule)
             is_wp = False
-            # Condition A: Waiting period not elapsed as of invoice/submission reference date (and hired on or before ref)
-            if ref and _as_date(ref) and hire <= _as_date(ref):
-                ref_d = _as_date(ref)
-                if end and end > ref_d:
+            ref_d = _as_date(ref) if ref else None
+            eff_d = _as_date(eff_dt) if eff_dt else None
+            if rule is not None:
+                end = _waiting_period_end(hire, rule)
+                # Condition A: Waiting period not elapsed as of invoice/submission reference date (and hired on or before ref)
+                if ref_d and hire <= ref_d:
+                    if end and end > ref_d:
+                        is_wp = True
+                # Condition B: Hired after reference date (or no invoice) - check against proposed effective date
+                elif eff_d and hire <= eff_d:
+                    if (end and end > eff_d) or (ref_d and hire > ref_d):
+                        is_wp = True
+                elif ref_d and hire > ref_d:
                     is_wp = True
-            # Condition B: Hired after reference date (or no invoice) - check against proposed effective date
-            elif eff_dt and _as_date(eff_dt) and hire <= _as_date(eff_dt):
-                eff_d = _as_date(eff_dt)
-                if (end and end > eff_d) or (0 <= (eff_d - hire).days <= 90):
+            else:
+                # No waiting-period rule documented: only explicit future hires after the billing/reference date are WP
+                if ref_d and hire > ref_d:
                     is_wp = True
 
             if is_wp:
@@ -3224,9 +3275,11 @@ def build_census(
         nm_low = (d.name or "").lower()
         is_final = bool(_FINAL_NAME_RE.search(nm_low))
         is_compiled = bool(_COMPILED_NAME_RE.search(nm_low))
+        is_dep_only_name = bool("dependent" in nm_low and "employee" not in nm_low)
         tier_primary = (
-            0 if is_sheet and "census" in nm_low
-            else (1 if is_sheet else (2 if "census" in nm_low else 3))
+            2 if is_sheet and is_dep_only_name
+            else (0 if is_sheet and "census" in nm_low
+                  else (1 if is_sheet else (3 if "census" in nm_low else 4)))
         )
         version_rank = 0 if is_final else (1 if is_compiled else 2)
         return (tier_primary, version_rank)

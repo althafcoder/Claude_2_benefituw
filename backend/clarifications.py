@@ -731,7 +731,9 @@ def missing_fein_and_effective_date_items(
                 {"company": p_comp},
             ))
 
-    # 2. Effective Date vs Expected Close Date conflict (strictly when Expected Close Date > Proposed Effective Date)
+    # 2. Effective Date checks:
+    #    (a) Effective Date vs Expected Close Date conflict (strictly when Expected Close Date > Proposed Effective Date)
+    #    (b) Expired / already-passed Proposed Effective Date (strictly when Proposed Effective Date < submission sent date)
     eff_dt = getattr(prospect, "effective_date", None)
     if hasattr(eff_dt, "date") and callable(eff_dt.date):
         eff_dt = eff_dt.date()
@@ -740,6 +742,7 @@ def missing_fein_and_effective_date_items(
             r"expected\s+close\s+date\s*[:\-]?\s*(\d{1,2}/\d{1,2}/20\d{2}|20\d{2}-\d{2}-\d{2}|[A-Za-z]{3,9}\.?\s+\d{1,2},?\s+20\d{2})",
             re.I,
         )
+        _eff_flagged = False
         for d in all_scan_docs:
             m_cl = _close_re.search((getattr(d, "text", "") or "")[:10000])
             if m_cl:
@@ -751,7 +754,24 @@ def missing_fein_and_effective_date_items(
                         f"Effective Date Conflict: The submission shows a proposed effective date of {eff_dt:%m/%d/%Y}, while the Expected Close Date is {cl_dt:%m/%d/%Y}. Please confirm the proposed effective date.",
                         {"effective_date": f"{eff_dt:%m/%d/%Y}", "expected_close_date": f"{cl_dt:%m/%d/%Y}"},
                     ))
+                    _eff_flagged = True
                     break
+        if not _eff_flagged:
+            sent_dt: Optional[date] = None
+            for d in all_scan_docs:
+                m_sd = _EMAIL_SENT_DATE_RE.search((getattr(d, "text", "") or "")[:4000])
+                if m_sd:
+                    sd_val = parse_date(m_sd.group(1))
+                    if sd_val:
+                        sent_dt = sd_val
+                        break
+            if sent_dt and eff_dt < sent_dt:
+                items.append(ClarificationItem(
+                    "EFFECTIVE_DATE_CONFLICT",
+                    [],
+                    f"Effective Date Confirmation: The submission lists a proposed effective date of {eff_dt:%m/%d/%Y}, which has already passed relative to the submission date ({sent_dt:%m/%d/%Y}). Please confirm the intended effective date.",
+                    {"effective_date": f"{eff_dt:%m/%d/%Y}", "submission_date": f"{sent_dt:%m/%d/%Y}"},
+                ))
 
     return items
 
@@ -777,9 +797,10 @@ def identical_dependent_dob_items(census: Any) -> list[ClarificationItem]:
                 dep_names = [_display(d) for d in group]
                 dob_str = d_dob.strftime("%m/%d/%Y") if hasattr(d_dob, "strftime") else str(d_dob)
                 emp_disp = _display(emp)
+                quantifier = "both" if len(dep_names) == 2 else "all"
                 text = (
                     f"{_join_names(dep_names)} (dependents of {emp_disp}) share the same date of birth ({dob_str}). "
-                    f"Please confirm both dates of birth are accurate."
+                    f"Please confirm {quantifier} dates of birth are accurate."
                 )
                 items.append(ClarificationItem(
                     "IDENTICAL_DEPENDENT_DOB",
