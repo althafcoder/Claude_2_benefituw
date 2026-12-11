@@ -711,15 +711,15 @@ def missing_fein_and_effective_date_items(
                     all_scan_docs.append(d)
 
     # 1. Missing FEIN check (only when docs were supplied and no FEIN exists anywhere)
-    p_fein = clean(getattr(prospect, "fein", "") or "")
+    p_fein = clean(getattr(prospect, "ein", "") or getattr(prospect, "fein", "") or "")
     if not p_fein and p_comp and all_scan_docs:
         _fein_re = re.compile(
-            r"\b(?:fein|federal\s*(?:employer\s*)?(?:tax\s*)?id|tax\s*id|ein)\b[^\n\d]{0,30}(\d{2}[-\s]?\d{7})\b",
+            r"\b(?:fein|federal\s*(?:employer|employee)?\s*(?:identification|tax)?\s*(?:number|id)|tax\s*id|ein)\b[^\n]{0,65}?(\d{2}[-\s]?\d{7})\b",
             re.I,
         )
         found_fein = False
         for d in all_scan_docs:
-            txt = (getattr(d, "text", "") or "")[:15000]
+            txt = getattr(d, "text", "") or ""
             if _fein_re.search(txt):
                 found_fein = True
                 break

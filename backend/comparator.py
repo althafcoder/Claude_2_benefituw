@@ -703,7 +703,7 @@ def run_comparison(census: Census, invs: list[InvoiceRecord], renewal: Optional[
                 census_plan_raw = clean(e.plan)
                 if not e.plan and inv.plan:
                     e.plan = inv.plan
-                if e.premium is None and inv.premium is not None:
+                if e.premium is None and inv.premium is not None and not getattr(inv, "_rate_from_schedule", False):
                     e.premium = inv.premium
                 if e.hire_date is None and getattr(inv, "hire_date", None) is not None:
                     e.hire_date = inv.hire_date
@@ -804,8 +804,14 @@ def run_comparison(census: Census, invs: list[InvoiceRecord], renewal: Optional[
                     if _cur_rate is not None and _cur_rate > 0:
                         eff_inv_prem = _cur_rate
                         inv.premium = _cur_rate
-                        if e.premium is None or e.premium <= 0:
-                            e.premium = _cur_rate
+                        setattr(inv, "_rate_from_schedule", True)
+                        # Clear bogus $0.00 EE-contribution placeholders on census premium so Col T stays blank
+                        # unless the census itself supplied a positive total monthly plan rate.
+                        if e.premium is not None and e.premium <= 0:
+                            e.premium = None
+                        for _pk_cur in {clean(inv.plan), clean(e.plan), clean(getattr(inv, "raw_plan", ""))}:
+                            if _pk_cur and (F.plan_rates.get((_pk_cur, _tier_for_cur)) or 0) <= 0:
+                                F.plan_rates[(_pk_cur, _tier_for_cur)] = _cur_rate
                 rr.plan, rr.tier, rr.inv_premium = inv.plan or e.plan, eff_inv_tier, eff_inv_prem
                 if rr.plan and census_plan_raw:
                     F.plan_display_names.setdefault(rr.plan, census_plan_raw)

@@ -955,6 +955,183 @@ def test_multifile_email_merge_dep_guard_strict_wp_retro_credit_and_wo_col_o(tmp
     assert "credit, fantasia" not in comp_txt
 
 
+def test_peo_dp_mar_plan_linking_waived_and_fillable_rfp_fein(tmp_path):
+    """Verify generic PEO + BER + MAR + Fillable RFP upgrades (zero hardcoding):
+    1. Wide-format 'Domestic Partner' preserves role='DP' (Marsh 'DP', SBU 'Partner') and matches ES cleanly.
+    2. 'UHC Health FSA' / 'Educational Assistance' / 'Adoption Assistance' are filtered as non-medical;
+       multi-benefit BER ancillary-only employees and Schedule A 'W' employees resolve to WO, while
+       Schedule A 'I' (Seasonal) vs Full Time census stays Coverage Not Determined with a conflict note.
+    3. Fillable RFP AcroForm fields past char 20,000 (With PEO / PEO Renewal Date / FEIN) are parsed
+       by check_peo_status(), check_renewal_required(), and missing_fein_and_effective_date_items(),
+       and an undated renewal rate schedule triggers a Renewal confirmation bullet in the email.
+    4. Abbreviated MAR plan labels ('500 Deductible', 'BCA HMO South') link dynamically to full BER
+       medical plans, backfilling Invoice Monthly Premium (Col R) and Renewal Premium (Col S) while
+       leaving Census Monthly Premium (Col T) blank when the BER only carries $0.00 EE contribution.
+    """
+    from datetime import date
+    import openpyxl
+    import pandas as pd
+    import census_config as C
+    from census_builder import _is_non_medical, build_census, refine_non_enrolled_statuses
+    from clarifications import missing_fein_and_effective_date_items
+    from comparator import run_comparison
+    from models import Findings, InvoiceRecord, Prospect, RenewalDoc
+    from plan_linker import _match_plan_against_renewal
+    from readers import RawDoc, RawTable
+    from router import build_missing_information_email_parts, check_peo_status, check_renewal_required, determine_routing
+    from workbook_writer import write_marsh_sheet, write_sbu_sheets
+
+    # 1. Non-medical filter catches Health FSA & assistance programs
+    assert _is_non_medical("UHC Health FSA", "FSA") is True
+    assert _is_non_medical("Educational Assistance", "") is True
+    assert _is_non_medical("Adoption Assistance", "") is True
+    assert _is_non_medical("UHC Choice Plus PPO 500 (90%)", "Medical") is False
+
+    # 2. Primary FT census + multi-benefit wide-dep BER + PEO Schedule A
+    census_rows = [
+        ["Employee Name", "DOB", "Gender", "Home Zip", "Work Status"],
+        ["Alpha, Jordan", "04/10/1988", "M", "93065", "Full Time"],
+        ["Beta, Morgan", "06/15/1990", "F", "93065", "Full Time"],
+        ["Gamma, Casey", "09/20/1985", "M", "93065", "Full Time"],
+        ["Delta, Riley", "11/12/1992", "F", "93065", "Full Time"],
+        ["Epsilon, Quinn", "02/03/2001", "F", "93065", "Full Time"],
+    ]
+    ber_rows = [
+        [
+            "Employee Name", "Benefit Type", "Plan Name", "Coverage Tier", "Employee Contribution",
+            "Dependent 1 Name", "Dependent 1 Relationship", "Dependent 1 DOB", "Dependent 1 Gender",
+        ],
+        ["Alpha, Jordan", "Medical", "UHC Choice Plus PPO 500 (90%)", "ES", 0.0,
+         "Alpha, Taylor", "Domestic Partner", "05/12/1989", "F"],
+        ["Beta, Morgan", "Medical", "Blue Shield of California HMO South", "EE", 0.0,
+         None, None, None, None],
+        ["Gamma, Casey", "Dental", "MetLife Dental PPO", "ES", 15.0,
+         None, None, None, None],
+        ["Gamma, Casey", "FSA", "UHC Health FSA", "EE", 50.0,
+         None, None, None, None],
+        ["Epsilon, Quinn", "Basic Life", "Group Basic Life", "EE", 0.0,
+         None, None, None, None],
+    ]
+    sched_a_text = (
+        "Schedule A\n"
+        "  00 10 ALPHA, JORDAN CA 93065 38 M 10 MANAGER 8810 CA F Y 40 S $5,000.00 $5,000.00 $5,000.00 B N S 0.0 51,57\n"
+        "  00 11 DELTA, RILEY CA 93065 34 F 10 ANALYST 8810 CA F Y 40 S $4,000.00 $4,000.00 $4,000.00 B N W 0.0 57,58\n"
+        "  01 12 EPSILON, QUINN CA 93065 25 F 10 SEASONAL 8810 CA S N 35 H $20.00 $2,500.00 $2,500.00 B N I 0.0\n"
+        "  Coverage Level: E - Employee S - Spouse C - Child K - Children F - Family I - Ineligible W - Waived\n"
+    )
+    rfp_tail_text = (
+        ("Padding line for multi-page fillable RFP PDF form.\n" * 500)
+        + "With PEO: Checked (/Yes_2)\n"
+        + "If yes which PEO and time frame: Insperity 15+ years\n"
+        + "PEO Renewal Date: 1/1/2027\n"
+        + "FEIN Federal Employee Identification Number_2: 12-3456789\n"
+    )
+
+    c_doc = RawDoc(path=Path("Employee_Census_Report.xlsx"), ext=".xlsx", text="", tables=[RawTable(name="Detail", df=pd.DataFrame(census_rows))])
+    ber_doc = RawDoc(path=Path("Benefit_Enrollment_Report.xlsx"), ext=".xlsx", text="Reported by Insperity on: 12/01/2026", tables=[RawTable(name="Detail", df=pd.DataFrame(ber_rows))])
+    sa_doc = RawDoc(path=Path("Schedule A.pdf"), ext=".pdf", text=sched_a_text, tables=[])
+    rfp_doc = RawDoc(path=Path("PEO_RFP_Fillable.pdf"), ext=".pdf", text=rfp_tail_text, tables=[])
+
+    census, meta = build_census([c_doc, ber_doc])
+    refine_non_enrolled_statuses(census, docs=[c_doc, ber_doc, sa_doc, rfp_doc])
+
+    alpha = next(e for e in census.employees if e.last == "Alpha")
+    gamma = next(e for e in census.employees if e.last == "Gamma")
+    delta = next(e for e in census.employees if e.last == "Delta")
+    epsilon = next(e for e in census.employees if e.last == "Epsilon")
+
+    # DP preserved on wide dependent
+    assert len(alpha.dependents) == 1 and alpha.dependents[0].role == "DP"
+    # Ancillary-only BER (Gamma) and Schedule A W (Delta) -> WO; Schedule A I conflict (Epsilon) -> blank
+    assert gamma.coverage == "WO"
+    assert delta.coverage == "WO"
+    assert epsilon.coverage == ""
+    assert any("Coverage Level I" in str(n) for n, _ in epsilon.notes)
+
+    # 3. PEO detection + 90-day renewal + fillable FEIN past char 20,000
+    prospect = Prospect(company="Synthetic Foundation Inc", state="CA")
+    is_peo, peo_name = check_peo_status(prospect, [rfp_doc, ber_doc])
+    assert is_peo is True and peo_name.lower() == "insperity"
+
+    mar = RenewalDoc(
+        path="MAR_Report.xlsx",
+        effective=None,
+        plans=["250 Deductible", "500 Deductible", "1700 Deductible - HDHP", "50 Deductible Dental and Vision", "BCA HMO North", "BCA HMO South", "Kaiser HMO CA South"],
+        current_rates={("500 Deductible", "ES"): 2168.56, ("BCA HMO South", "EE"): 742.10},
+        rates={("500 Deductible", "ES"): 2471.30, ("BCA HMO South", "EE"): 815.40},
+    )
+    assert _match_plan_against_renewal("UHC Choice Plus PPO 500 (90%)", mar) == "500 Deductible"
+    assert _match_plan_against_renewal("Blue Shield of California HMO South", mar) == "BCA HMO South"
+
+    ren_req, ren_reason = check_renewal_required(prospect, renewal_doc=mar, docs=[rfp_doc, ber_doc])
+    assert ren_req is True and "Insperity" in ren_reason
+    assert not any(it.category == "MISSING_FEIN" for it in missing_fein_and_effective_date_items(prospect, docs=[rfp_doc]))
+
+    # 4. Comparison: MAR current rate -> Col R, renewal rate -> Col S, Col T stays blank, ES+DP -> Match
+    invs = [
+        InvoiceRecord(first="Jordan", last="Alpha", raw_name="Alpha, Jordan", tier="ES",
+                      plan="UHC Choice Plus PPO 500 (90%)", raw_plan="UHC Choice Plus PPO 500 (90%)",
+                      premium=0.0, status="Active", source="Benefit_Enrollment_Report.xlsx"),
+        InvoiceRecord(first="Morgan", last="Beta", raw_name="Beta, Morgan", tier="EE",
+                      plan="Blue Shield of California HMO South", raw_plan="Blue Shield of California HMO South",
+                      premium=0.0, status="Active", source="Benefit_Enrollment_Report.xlsx"),
+    ]
+    F = Findings()
+    F.renewal_effective = mar.effective
+    F.renewal_reason = ren_reason
+    results = run_comparison(census, invs, renewal=mar, meta=meta, F=F, have_invoice=True, renewal_required=True)
+
+    assert results[id(alpha)].result == "Match"
+    assert results[id(alpha)].inv_premium == 2168.56
+    assert results[id(alpha)].renewal_premium == 2471.30
+    beta = next(e for e in census.employees if e.last == "Beta")
+    assert results[id(beta)].inv_premium == 742.10
+    assert results[id(beta)].renewal_premium == 815.40
+    assert results[id(epsilon)].result == "Coverage Not Determined"
+
+    # Marsh & SBU workbooks: DP -> 'DP' on Marsh, 'Partner' on SBU, Col T blank on $0 BER
+    marsh_out = tmp_path / "Synth_Marsh.xlsx"
+    wb_m = openpyxl.load_workbook(C.MARSH_TEMPLATE_PATH)
+    write_marsh_sheet(wb_m["Group Info + Census"], census, prospect, results)
+    wb_m.save(marsh_out)
+    wb_m.close()
+    wb_chk = openpyxl.load_workbook(marsh_out, data_only=True)
+    ws_m = wb_chk["Group Info + Census"]
+    m_rows = {f"{ws_m.cell(r, 2).value} {ws_m.cell(r, 3).value}": r for r in range(14, ws_m.max_row + 1) if ws_m.cell(r, 2).value}
+    assert ws_m.cell(m_rows["Taylor Alpha"], 7).value == "DP"
+    assert ws_m.cell(m_rows["Jordan Alpha"], 18).value == 2168.56
+    assert ws_m.cell(m_rows["Jordan Alpha"], 19).value == 2471.30
+    assert ws_m.cell(m_rows["Jordan Alpha"], 20).value is None
+    wb_chk.close()
+
+    sbu_out = tmp_path / "Synth_SBU.xlsx"
+    wb_s = openpyxl.load_workbook(C.SBU_TEMPLATE_PATH)
+    write_sbu_sheets(wb_s, census, prospect)
+    wb_s.save(sbu_out)
+    wb_s.close()
+    wb_s_chk = openpyxl.load_workbook(sbu_out, data_only=True)
+    ws_s = wb_s_chk["Census"]
+    s_rows = {f"{ws_s.cell(r, 1).value} {ws_s.cell(r, 2).value}": r for r in range(5, ws_s.max_row + 1) if ws_s.cell(r, 1).value}
+    assert ws_s.cell(s_rows["Taylor Alpha"], 3).value == "Partner"
+    wb_s_chk.close()
+
+    # Email: Renewal section present for undated MAR, Schedule A conflict present, no false Missing FEIN
+    routing = determine_routing(prospect)
+    _, secs = build_missing_information_email_parts(
+        prospect=prospect, routing=routing, findings=F, census=census,
+        have_census=True, have_invoice=True, have_renewal=True,
+        renewal_required=True, claims_required=False, ghq_present=False, ghq_partial=False,
+        roles={"rfp": [rfp_doc]}, selected_invoices=[], invoice_records=invs, results=results, docs=[rfp_doc, sa_doc],
+    )
+    sec_map = dict(secs)
+    assert "Renewal" in sec_map
+    assert "01/01/2027" in "\n".join(sec_map["Renewal"])
+    comp_txt = "\n".join(sec_map.get("Census vs. Invoice Comparison", [])).lower()
+    assert "fein" not in comp_txt
+    assert "quinn epsilon" in comp_txt and "seasonal / ineligible" in comp_txt
+
+
+
 
 
 

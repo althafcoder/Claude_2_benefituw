@@ -202,8 +202,18 @@ def _is_non_medical(plan_name: str, plan_type: str = "") -> bool:
         r"\b(ltd|std)[\d\-]*\b", r"\b(accid|accident)\b", r"\b(fsa|dca)\b", r"\b(legal)\b", r"\b(pet)\b",
         r"\b(indemn|indemnity|hosp|hospital|hos|wagmo|gtl|lgl|crl)\b", r"\b(crit|critical)\b", r"\b(identity)\b", r"\bad&d\b",
         r"\b(basic\s+life|group\s+life|voluntary\s+life|add\s+\d+k?)\b",
-        r"\b(spending|401k|401\(k\)|401\s*k|retirement|pension|commuter|transit|parking|eap)\b"
+        r"\b(spending|401k|401\(k\)|401\s*k|retirement|pension|commuter|transit|parking|eap)\b",
+        r"\b(educational\s+(?:assistance|reimbursement)|tuition\s+(?:assistance|reimbursement)|adoption\s+assistance)\b",
     )
+
+    # Unambiguous non-medical spending/reimbursement accounts (even when 'Health' or carrier name appears, e.g. 'UHC Health FSA')
+    if re.search(
+        r"\b(?:health(?:care)?\s*fsa|limited[\s\-]*purpose\s*fsa|dependent\s*care\s*(?:fsa|account)|"
+        r"fsa|dca|commuter\s*benefit|transit\s*benefit|parking\s*benefit|"
+        r"educational\s+(?:assistance|reimbursement)|tuition\s+(?:assistance|reimbursement)|adoption\s+assistance)\b",
+        cleaned,
+    ):
+        return True
 
     # 1. Explicit plan_type / Benefit column takes highest precedence when present
     pt = clean(plan_type).lower().strip()
@@ -1589,7 +1599,7 @@ def _parse_table(
             rel_str = gv("rel")
             if rel_str:
                 std_r = std_relationship(rel_str)
-                if std_r in ("SP", "CH"):
+                if std_r in ("SP", "DP", "CH"):
                     dp_role = std_r
             dp = Person(dp_role, dfirst, dlast, source=fname, rel_raw=rel_str or kind)
             dp.record_id = _next_record_id(st)
@@ -1816,6 +1826,65 @@ def refine_non_enrolled_statuses(census: Census, reference_date=None,
             _cat_counts[c] = _cat_counts.get(c, 0) + 1
     dominant_cat = max(_cat_counts, key=_cat_counts.get) if _cat_counts else ""
 
+    # Identify multi-benefit enrollment report files that enumerate BOTH active medical plans and
+    # ancillary/non-medical lines (e.g. Dental/Vision). An eligible employee who actively elected
+    # ancillary benefits on such a report while carrying no medical election has waived medical (WO).
+    _file_has_med: set[str] = set()
+    _file_has_non_med: set[str] = set()
+    for _e in census.employees:
+        for _ca in (getattr(_e, "coverage_associations", None) or []):
+            _cf = clean(_ca.get("file", ""))
+            if not _cf:
+                continue
+            _cp = clean(_ca.get("plan", ""))
+            _cpt = clean(_ca.get("plan_type", ""))
+            if _ca.get("is_medical") and _cp and _cp.upper() not in ("NA", "N/A", "NONE", "WAIVED") and not _is_non_medical(_cp, _cpt):
+                _file_has_med.add(_cf)
+            elif not _ca.get("is_medical") and (_cp or _cpt):
+                _file_has_non_med.add(_cf)
+    multi_benefit_med_files = _file_has_med & _file_has_non_med
+
+    # Parse explicit PEO Schedule A / roster coverage codes when a submitted document defines
+    # a coverage legend (e.g. "I - Ineligible  W - Waived"). Maps (norm_first_token, norm_last)
+    # -> {"cov_level": "W"|"I"|..., "work_code": "F"|"P"|"S"|"", "source": doc.name}.
+    schedule_cov_by_name: dict[tuple[str, str], dict[str, str]] = {}
+    schedule_cov_by_last: dict[str, list[tuple[str, dict[str, str]]]] = {}
+    for _d in (docs or []):
+        _txt = getattr(_d, "text", "") or ""
+        if not _txt:
+            continue
+        if not (re.search(r"\bW\s*[-–=:]\s*Waived\b", _txt, re.I) and re.search(r"\bI\s*[-–=:]\s*Ineligible\b", _txt, re.I)):
+            continue
+        _lines = _txt.splitlines()
+        for _li, _ln in enumerate(_lines):
+            _m_row = re.match(r"^\s*\d{2}\s+\d+\s+([A-Z][A-Z'\-]+(?:-[A-Z'\-]+)*),\s*(.+)$", _ln)
+            if not _m_row:
+                continue
+            _m_cov = re.search(r"\b[BSWM]\s+[YN]\s+([ESCKFIW])\s+\d+(?:\.\d+)?\b", _ln)
+            if not _m_cov:
+                continue
+            _last_raw = _m_row.group(1).strip()
+            _rest = _m_row.group(2)
+            _m_st = re.search(r"\b[A-Z]{2}\s+\d{5}\b", _rest)
+            _first_part = _rest[:_m_st.start()].strip() if _m_st else ""
+            _first_tok = re.sub(r"[^a-z]", "", (_first_part.split()[0] if _first_part.split() else "").lower())
+            if not _first_tok and _li + 1 < len(_lines):
+                # Wrapped first name on continuation line
+                _m_next = re.match(r"^\s*(?:\d+\s+)?([A-Z][A-Z'\-]{1,})\b", _lines[_li + 1])
+                if _m_next:
+                    _first_tok = re.sub(r"[^a-z]", "", _m_next.group(1).lower())
+            _last_tok = re.sub(r"[^a-z]", "", _last_raw.lower())
+            _m_wc = re.search(r"\b[A-Z]{2}\s+([FPS])\s+[YN]\s+\d+\s+[SHC]\b", _ln)
+            _info = {
+                "cov_level": _m_cov.group(1).upper(),
+                "work_code": _m_wc.group(1).upper() if _m_wc else "",
+                "source": getattr(_d, "name", "") or "Schedule A",
+            }
+            if _last_tok:
+                if _first_tok:
+                    schedule_cov_by_name[(_first_tok, _last_tok)] = _info
+                schedule_cov_by_last.setdefault(_last_tok, []).append((_first_tok, _info))
+
     for e in census.employees:
         if e.plan and e.plan.upper() not in ("NA", "N/A"):
             continue                                    # enrolled - leave alone
@@ -1832,6 +1901,63 @@ def refine_non_enrolled_statuses(census: Census, reference_date=None,
             cov_raw=getattr(e, "cov_raw", ""),
             plan=getattr(e, "plan", ""),
         )
+        # Explicit PEO Schedule A coverage code lookup FIRST (legend-verified W=Waived vs I=Ineligible).
+        # Must run before ancillary-only inference so a Full-Time census vs Schedule A Seasonal/Ineligible (I)
+        # conflict is preserved as Coverage Not Determined + clarification rather than coerced to WO.
+        _schedule_ineligible_conflict = False
+        if not has_waiver and schedule_cov_by_last and e.last:
+            _ef_tok = re.sub(r"[^a-z]", "", ((e.first or "").split()[0] if (e.first or "").split() else "").lower())
+            _el_tok = re.sub(r"[^a-z]", "", (e.last or "").lower())
+            _sched_rec = schedule_cov_by_name.get((_ef_tok, _el_tok)) if (_ef_tok and _el_tok) else None
+            if _sched_rec is None and _el_tok in schedule_cov_by_last:
+                _same_last = schedule_cov_by_last[_el_tok]
+                if len(_same_last) == 1 and (not _same_last[0][0] or not _ef_tok or _same_last[0][0] == _ef_tok):
+                    _sched_rec = _same_last[0][1]
+            if _sched_rec:
+                _sc_lvl = _sched_rec.get("cov_level", "")
+                _sc_wc = _sched_rec.get("work_code", "")
+                _sc_src = _sched_rec.get("source", "Schedule A")
+                if _sc_lvl == "W" and _sc_wc != "P":
+                    has_waiver = True
+                    if not getattr(e, "waive_reason", ""):
+                        e.waive_reason = f"Waived on {_sc_src} (Coverage Level W)"
+                elif _sc_lvl == "I":
+                    _emp_disp = str(getattr(e, "disposition", "") or "")
+                    _emp_wc_info = f"{e.worker_category} {e.job_title} {e.position_status}".lower()
+                    _is_already_non_ft = bool(
+                        _emp_disp.startswith("EXCLUDE_")
+                        or re.search(r"\b(part[\s\-]?time|pt|temp|temporary|intern|seasonal|prn|per\s*diem)\b", _emp_wc_info)
+                    )
+                    if not _is_already_non_ft:
+                        _schedule_ineligible_conflict = True
+                        _wc_desc = "Seasonal / Ineligible" if _sc_wc == "S" else "Ineligible"
+                        _conflict_msg = (
+                            f"Conflict: census lists Full Time, but {_sc_src} lists {_wc_desc} (Coverage Level I) "
+                            f"- please confirm employment status and medical eligibility."
+                        )
+                        if not any("Coverage Level I" in str(nt) for nt, _ in (e.notes or [])):
+                            e.note(_conflict_msg, red=True)
+                        _email_conflict = f"{e.display}: {_conflict_msg}"
+                        if _email_conflict not in census.census_notes:
+                            census.census_notes.append(_email_conflict)
+
+        # Ancillary-only enrollment on a multi-benefit enrollment report (e.g. Dental/Vision elected,
+        # no medical line on a BER that carries active medical enrollees) confirms medical waiver (WO),
+        # unless Schedule A flagged an explicit Ineligible/Seasonal conflict.
+        if not has_waiver and not _schedule_ineligible_conflict and multi_benefit_med_files:
+            _has_anc_election = any(
+                clean(_ca.get("file", "")) in multi_benefit_med_files
+                and not _ca.get("is_medical")
+                and clean(_ca.get("plan", "")).lower() not in ("", "na", "n/a", "none", "waived", "declined")
+                and (
+                    clean(_ca.get("tier", "")).lower() not in ("waived", "declined", "none")
+                )
+                for _ca in (getattr(e, "coverage_associations", None) or [])
+            )
+            if _has_anc_election:
+                has_waiver = True
+                if not getattr(e, "waive_reason", ""):
+                    e.waive_reason = "Elected ancillary benefits only (no medical election on benefit enrollment report)"
         cat = _category_code(e.worker_category)
         eclass = _category_code(e.eligibility_class)
 
@@ -2614,14 +2740,14 @@ def _link_dependents(st: _State, effective_date=None) -> None:
                 dup.first = p.first
             p_rel = std_relationship(p.rel_raw) if p.rel_raw else ""
             d_rel = std_relationship(dup.rel_raw) if dup.rel_raw else ""
-            if p_rel in ("SP", "CH") and d_rel not in ("SP", "CH"):
+            if p_rel in ("SP", "DP", "CH") and d_rel not in ("SP", "DP", "CH"):
                 dup.role, dup.rel_raw = p_rel, p.rel_raw    # explicit relationship beats a defaulted one
                 dup.notes = [n for n in dup.notes if not str(n[0]).startswith(
                     ("Missing Dependent Relationship", "Unrecognised Relationship"))]
-            elif p.role in ("SP", "CH") and dup.role not in ("SP", "CH"):
+            elif p.role in ("SP", "DP", "CH") and dup.role not in ("SP", "DP", "CH"):
                 dup.role = p.role
-            elif p.role == "SP" and dup.role != "SP" and d_rel != "CH":
-                dup.role = "SP"
+            elif p.role in ("SP", "DP") and dup.role not in ("SP", "DP") and d_rel != "CH":
+                dup.role = p.role
             if not had_dob and dup.dob:
                 dup.notes = [n for n in dup.notes if n[0] != "Missing Date of Birth"]
             dup.subscriber_id = emp.record_id

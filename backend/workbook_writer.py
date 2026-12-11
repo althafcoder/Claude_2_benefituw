@@ -1684,7 +1684,7 @@ def write_marsh_sheet(ws, census: Census, prospect: Prospect, results: dict[int,
                     # Section 8.7 / 19: Column T = census monthly premium (from census, proposal current rates, or Most Used Plan)
                     if (has_any_comparison or p.premium is not None) and not _is_non_enr_or_blank:
                         c_prem_val = rr.inv_premium if (used_mup and rr.inv_premium is not None) else p.premium
-                        if c_prem_val is not None:
+                        if c_prem_val is not None and float(c_prem_val) > 0:
                             tp = _write_cell_safe(ws, r, comp_cols["census_premium"], c_prem_val)
                             tp.number_format = "$#,##0.00"
                             tp.alignment = Alignment(vertical="center", horizontal="right")

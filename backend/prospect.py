@@ -426,7 +426,7 @@ def _text_fill(merged: dict, primary_docs: list[RawDoc], fallback_docs: list[Raw
 
 
 _REN_DATE_RE = re.compile(
-    r"(?:insurance\s+renewal\s+date|current\s+renewal(?:\s+date)?|medical\s+renewal\s+date|renewal\s+date|\bRD)\s*[:\-|\s]+\s*"
+    r"(?:insurance\s+renewal\s+date|peo\s+renewal\s+date|current\s+renewal(?:\s+date)?|medical\s+renewal\s+date|renewal\s+date|\bRD)\s*[:\-|\s]+\s*"
     r"(\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{2,4}|[A-Za-z]{3,9}\.?\s+\d{1,2},?\s+\d{4})",
     re.I,
 )
@@ -448,8 +448,8 @@ def _extract_renewal_date(docs: list[RawDoc]):
                             dt = parse_date(nxt)
                             if dt:
                                 return dt
-        # Check narrative text (emails / RFPs / GHQs)
-        m = _REN_DATE_RE.search((getattr(d, "text", "") or "")[:6000])
+        # Check narrative text (emails / RFPs / GHQs, including appended PDF AcroForm fields)
+        m = _REN_DATE_RE.search(getattr(d, "text", "") or "")
         if m:
             dt = parse_date(m.group(1))
             if dt:

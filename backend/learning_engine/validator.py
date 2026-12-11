@@ -835,7 +835,7 @@ class UnderwritingValidator:
                 if cov_u in ("EE", "WO", "WP", "NE") and active_deps:
                     tier_dep_defects.append(f"{emp.display} (tier={cov_u} has {len(active_deps)} active dependent(s))")
                 elif cov_u == "ES" and active_deps:
-                    sp_cnt = sum(1 for d in active_deps if d.role == "SP")
+                    sp_cnt = sum(1 for d in active_deps if d.role in ("SP", "DP"))
                     has_ch = any(d.role == "CH" for d in active_deps)
                     if sp_cnt > 1 or has_ch:
                         tier_dep_defects.append(f"{emp.display} (tier=ES has dependent roles {[d.role for d in active_deps]})")

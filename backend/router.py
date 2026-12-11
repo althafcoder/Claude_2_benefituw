@@ -338,19 +338,66 @@ def check_peo_status(prospect: Prospect, docs: list[RawDoc] | None = None) -> tu
         if p in combined:
             return True, p.title()
 
-    # Check doc texts for PEO declaration
+    # Check doc texts for PEO declaration (scan full text so appended PDF AcroForm fields are included)
     if docs:
+        from utils import clean as _clean_txt
+        _NON_PEO_VALS = ("none", "n/a", "na", "no", "false", "direct", "not applicable", "")
+        _FORM_PROMPT_RE = re.compile(
+            r"(?:if\s+yes|\bwhich\b|\bplease\b|\bspecify\b|\bselect\b|\benter\b|\bcheck\b|\?|___|class\s*:)",
+            re.I,
+        )
+        _explicit_no_peo = False
         for d in docs:
-            t = (d.text or "")[:4000].lower()
+            full_txt = d.text or ""
+            t = full_txt.lower()
+            if re.search(r"are\s+you\s+currently\s+utilizing\s+a\s+peo\?\s*(?:no\b|off|unchecked)", t) or re.search(
+                r"\bwith\s+peo\s*:\s*checked\s*\(/no", t
+            ):
+                _explicit_no_peo = True
+            # Fillable RFP AcroForm fields (e.g. "With PEO: Checked (/Yes_2)" + "If yes which PEO...: Insperity 15+ years")
+            m_which = re.search(r"(?:^|\n)\s*if\s+yes[^\n:]{0,40}which\s+peo[^\n:]{0,40}:\s*([^\n]+)", full_txt, re.I)
+            if m_which:
+                raw_peo_val = _clean_txt(m_which.group(1))
+                if raw_peo_val and raw_peo_val.lower() not in _NON_PEO_VALS and not _FORM_PROMPT_RE.search(raw_peo_val):
+                    for p in PEO_PROVIDERS:
+                        if p in raw_peo_val.lower():
+                            return True, p.title()
+                    return True, raw_peo_val
             if "current peo:" in t or "peo:" in t:
-                for line in t.splitlines():
-                    if "current peo:" in line or "peo:" in line:
-                        val = line.split(":")[-1].strip()
-                        if val and val.lower() not in ("none", "n/a", "na", "no", "false", "direct", "not applicable", ""):
+                for line in full_txt.splitlines():
+                    ll = line.lower()
+                    if "current peo:" in ll or re.search(r"(?:^|\s)peo:\s*", ll):
+                        val = line.split(":", 1)[-1].strip()
+                        if val and val.lower() not in _NON_PEO_VALS and not _FORM_PROMPT_RE.search(val) and ":" not in val:
+                            if re.match(r"^checked\s*\(/no", val, re.I):
+                                continue
+                            if re.match(r"^checked\s*\(/yes", val, re.I):
+                                # Checked Yes on "With PEO:" -> look up provider across docs below
+                                for _d2 in docs:
+                                    _t2 = (_d2.text or "").lower()
+                                    for p in PEO_PROVIDERS:
+                                        if p in _t2:
+                                            return True, p.title()
+                                return True, "PEO"
                             return True, val
             for p in PEO_PROVIDERS:
                 if f"peo: {p}" in t or f"peo - {p}" in t or f"payroll: {p}" in t:
                     return True, p.title()
+        # Secondary check: explicit PEO report stamp or "were you recently in a PEO relationship: Checked (/Yes)"
+        # unless the GHQ/RFP explicitly declared No current PEO.
+        if not _explicit_no_peo:
+            _has_peo_yes_chk = any(
+                re.search(r"\bwith\s+peo\s*:\s*checked\s*\(/yes", (d.text or ""), re.I)
+                or re.search(r"were\s+you\s+recently\s+in\s+a\s+peo\s+relationship\s*:\s*checked\s*\(/yes", (d.text or ""), re.I)
+                for d in docs
+            )
+            for d in docs:
+                t = (d.text or "").lower()
+                for p in PEO_PROVIDERS:
+                    if re.search(rf"\breported\s+by\s+{re.escape(p)}\b", t) or (_has_peo_yes_chk and re.search(rf"\b{re.escape(p)}\b", t)):
+                        return True, p.title()
+            if _has_peo_yes_chk:
+                return True, "PEO"
 
     return False, ""
 
@@ -1064,7 +1111,10 @@ def build_missing_information_email_parts(
                     cn_s = str(cn_note or "").strip()
                     if not cn_s or cn_s.lower() in seen_clar_low:
                         continue
-                    if "appears as an employee on" in cn_s.lower() and "please confirm" in cn_s.lower():
+                    if (
+                        ("appears as an employee on" in cn_s.lower() and "please confirm" in cn_s.lower())
+                        or ("conflict:" in cn_s.lower() and "please confirm" in cn_s.lower())
+                    ):
                         clar_items.append(cn_s)
                         seen_clar_low.add(cn_s.lower())
             if clar_items:
@@ -1078,33 +1128,47 @@ def build_missing_information_email_parts(
         sections.append(("Renewal", [
             "Current PEO renewal document with proposed renewal rates is required as the prospect is with a PEO and renewal is within 90 days."
         ]))
-    elif renewal_required and have_renewal and roles:
+    elif renewal_required and have_renewal:
+        ren_items: list[str] = []
         # Multi-entity check: when multiple entity censuses exist but fewer renewal docs were provided,
         # identify any entity whose renewal document was not included (e.g., Magnolia in a 7-entity group).
-        census_docs = roles.get("census") or []
-        ren_role_docs = roles.get("renewal") or []
-        if len(census_docs) > len(ren_role_docs) and len(ren_role_docs) >= 1:
-            ren_names_texts = [f"{getattr(d, 'name', '')} {(getattr(d, 'text', '') or '')[:1500]}" for d in ren_role_docs]
-            ren_blob = " ".join(ren_names_texts).lower()
-            # Build initials/acronyms of renewal filenames (e.g. "A Perfect Smile" -> "aps")
-            ren_acronyms = set()
-            for d in ren_role_docs:
-                wds = re.findall(r"[A-Za-z]+", Path(getattr(d, "name", "")).stem)
-                for n in range(2, min(5, len(wds) + 1)):
-                    ren_acronyms.add("".join(w[0].lower() for w in wds[:n]))
-            missing_ren_entities: list[str] = []
-            for cd in census_docs:
-                stem = re.sub(r"(?i)\b(ee\s*census|eecensus|employee\s*census|census|updated|final|copy)\b", " ", Path(getattr(cd, "name", "")).stem)
-                stem = re.sub(r"[_\-\(\)\[\]]+", " ", stem)
-                tokens = [t for t in stem.split() if len(t) >= 3]
-                if tokens and not any((t.lower() in ren_blob or t.lower() in ren_acronyms) for t in tokens):
-                    ent_label = " ".join(tokens).strip()
-                    if ent_label and ent_label not in missing_ren_entities:
-                        missing_ren_entities.append(ent_label)
-            if missing_ren_entities:
-                sections.append(("Renewal", [
-                    f"Renewal document(s) were not provided for the following entity/entities (required under PEO 90-day rule): {', '.join(missing_ren_entities)}."
-                ]))
+        if roles:
+            census_docs = roles.get("census") or []
+            ren_role_docs = roles.get("renewal") or []
+            if len(census_docs) > len(ren_role_docs) and len(ren_role_docs) >= 1:
+                ren_names_texts = [f"{getattr(d, 'name', '')} {(getattr(d, 'text', '') or '')[:1500]}" for d in ren_role_docs]
+                ren_blob = " ".join(ren_names_texts).lower()
+                # Build initials/acronyms of renewal filenames (e.g. "A Perfect Smile" -> "aps")
+                ren_acronyms = set()
+                for d in ren_role_docs:
+                    wds = re.findall(r"[A-Za-z]+", Path(getattr(d, "name", "")).stem)
+                    for n in range(2, min(5, len(wds) + 1)):
+                        ren_acronyms.add("".join(w[0].lower() for w in wds[:n]))
+                missing_ren_entities: list[str] = []
+                for cd in census_docs:
+                    stem = re.sub(r"(?i)\b(ee\s*census|eecensus|employee\s*census|census|updated|final|copy)\b", " ", Path(getattr(cd, "name", "")).stem)
+                    stem = re.sub(r"[_\-\(\)\[\]]+", " ", stem)
+                    tokens = [t for t in stem.split() if len(t) >= 3]
+                    if tokens and not any((t.lower() in ren_blob or t.lower() in ren_acronyms) for t in tokens):
+                        ent_label = " ".join(tokens).strip()
+                        if ent_label and ent_label not in missing_ren_entities:
+                            missing_ren_entities.append(ent_label)
+                if missing_ren_entities:
+                    ren_items.append(
+                        f"Renewal document(s) were not provided for the following entity/entities (required under PEO 90-day rule): {', '.join(missing_ren_entities)}."
+                    )
+        # Undated renewal / allocation schedule confirmation: when a PEO renewal rate schedule is provided
+        # without an explicit printed renewal effective date (e.g. Medical Allocation Report), ask to confirm
+        # the effective date and that the proposed rates are final.
+        if findings is not None and getattr(findings, "renewal_effective", None) is None:
+            ren_dt_match = re.search(r"\b(\d{2}/\d{2}/\d{4})\b", str(getattr(findings, "renewal_reason", "") or ""))
+            eff_clause = f" effective {ren_dt_match.group(1)}" if ren_dt_match else ""
+            ren_items.append(
+                f"The submitted renewal/rate schedule shows proposed renewal rates without an explicit effective date. "
+                f"Please confirm these are the final renewal rates{eff_clause} and provide the official dated renewal document if available."
+            )
+        if ren_items:
+            sections.append(("Renewal", ren_items))
 
     # 6. Claims Documents Section (Include ONLY when required under Self/Level & >50 EEs rule)
     if claims_required:

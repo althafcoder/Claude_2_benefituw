@@ -394,7 +394,10 @@ def _records_from_tables(
             joined_vals = " ".join(vals).lower()
             if not any(vals):
                 continue
-            if any(k in joined_vals for k in ("total", "subtotal", "department details", "provider details", "dept code")):
+            if (
+                any(k in joined_vals for k in ("total", "subtotal", "department details", "provider details", "dept code"))
+                or re.search(r"\bclient\s*id\s*[-:#]", joined_vals)
+            ):
                 # Capture printed TOTALS row gross & ancillary totals if present
                 if "total" in joined_vals and "amount due" not in joined_vals and "subtotal" not in joined_vals:
                     if gross_col_idx is not None and gross_col_idx < len(s):

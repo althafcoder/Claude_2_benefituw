@@ -86,6 +86,92 @@ def _match_plan_against_renewal(plan_text: str, renewal: Any) -> Optional[str]:
             if desc_hit:
                 return desc_to_id[desc_hit]
 
+    # 5. Generic structural matching for abbreviated PEO rate-schedule labels (e.g. MAR reports):
+    #    exclude non-medical rows (Dental/Vision), preserve HDHP vs non-HDHP separation, and require
+    #    a unique winner by either (a) carrier-abbreviation + network + region, or (b) deductible number.
+    med_ren_plans = [
+        cand for cand in renewal.plans
+        if not re.search(r"\b(dental|vision|life|ltd|std|accident|critical|fsa|commuter)\b", cand, re.I)
+    ]
+    if med_ren_plans:
+        p_low = p.lower()
+        p_is_hdhp = bool(re.search(r"\b(hdhp|hsa|cdhp|high\s+deductible)\b", p_low))
+        p_nets = _network_types(p)
+
+        # 5a. Carrier-abbreviation + network + region match (e.g. "Blue Shield of California HMO South" -> "BCA HMO South")
+        _REGION_RE = re.compile(r"\b(north|south|east|west|central|northern|southern)\b", re.I)
+        p_regions = {m.lower()[:5] for m in _REGION_RE.findall(p_low)}
+        _CARRIER_ALIASES = (
+            (r"\b(?:blue\s+shield\s+of\s+california|blue\s+cross\s+of\s+california|blue\s+cross\s+blue\s+shield\s+of\s+california|bsc|bca)\b", "bca"),
+            (r"\b(?:united\s*healthcare|uhc)\b", "uhc"),
+            (r"\b(?:kaiser(?:\s+permanente)?)\b", "kaiser"),
+            (r"\b(?:aetna)\b", "aetna"),
+            (r"\b(?:cigna)\b", "cigna"),
+            (r"\b(?:anthem)\b", "anthem"),
+            (r"\b(?:humana)\b", "humana"),
+        )
+
+        def _carrier_tag(txt: str) -> str:
+            tl = txt.lower()
+            for pat, tag in _CARRIER_ALIASES:
+                if re.search(pat, tl):
+                    return tag
+            return ""
+
+        p_carrier = _carrier_tag(p_low)
+        if p_carrier and p_nets:
+            cr_hits = []
+            for cand in med_ren_plans:
+                c_low = cand.lower()
+                c_nets = _network_types(cand)
+                if not (p_nets & c_nets):
+                    continue
+                c_carrier = _carrier_tag(c_low)
+                if c_carrier != p_carrier:
+                    continue
+                c_regions = {m.lower()[:5] for m in _REGION_RE.findall(c_low)}
+                if p_regions and c_regions and p_regions != c_regions:
+                    continue
+                if p_regions and not c_regions:
+                    continue
+                cr_hits.append(cand)
+            if len(cr_hits) == 1:
+                return cr_hits[0]
+
+        # 5b. Deductible-number matching for abbreviated schedule labels (e.g. "UHC Choice Plus PPO 500 (90%)" -> "500 Deductible")
+        #     Strip parenthetical coinsurance/year annotations like "(90%)" or "(2027)" before extracting deductible amounts.
+        p_no_pct = re.sub(r"\b\d{1,3}\s*%", " ", p_low)
+        p_deds = {
+            int(n) for n in re.findall(r"\b(\d{3,5})\b", p_no_pct)
+            if not (2020 <= int(n) <= 2035)
+        }
+        if p_deds:
+            ded_hits = []
+            for cand in med_ren_plans:
+                c_low = cand.lower()
+                if "deductible" not in c_low and not (p_nets and (p_nets & _network_types(cand))):
+                    continue
+                c_is_hdhp = bool(re.search(r"\b(hdhp|hsa|cdhp|high\s+deductible)\b", c_low))
+                if c_is_hdhp != p_is_hdhp:
+                    continue
+                # If both name explicit networks (e.g. HMO vs PPO), they must agree
+                c_nets = _network_types(cand)
+                if p_nets and c_nets and not (p_nets & c_nets):
+                    continue
+                # If both name explicit carriers, they must agree
+                c_carrier = _carrier_tag(c_low)
+                if p_carrier and c_carrier and p_carrier != c_carrier:
+                    continue
+                c_no_pct = re.sub(r"\b\d{1,3}\s*%", " ", c_low)
+                c_deds = {
+                    int(n) for n in re.findall(r"\b(\d{3,5})\b", c_no_pct)
+                    if not (2020 <= int(n) <= 2035)
+                }
+                if p_deds & c_deds:
+                    ded_hits.append(cand)
+            if len(ded_hits) == 1:
+                return ded_hits[0]
+
     return None
 
 
