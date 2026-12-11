@@ -666,12 +666,17 @@ def reconcile_wide_dependents_and_non_medical_plans(
     if not employees:
         return stats
 
-    # 1. Clean strictly non-medical plans from invoice_records
+    # 1. Clean strictly non-medical plans and metadata footer rows from invoice_records
     if isinstance(invoice_records, list) and invoice_records:
         orig_len = len(invoice_records)
         invoice_records[:] = [
             r for r in invoice_records
             if not is_strict_non_medical_plan(getattr(r, "plan", "") or getattr(r, "raw_plan", ""))
+            and not re.search(
+                r"\bclient\s*id\s*[-:#]",
+                f"{getattr(r, 'raw_name', '')} {getattr(r, 'first', '')} {getattr(r, 'last', '')}",
+                re.I,
+            )
         ]
         stats["inv_non_med_removed"] = orig_len - len(invoice_records)
 
@@ -796,15 +801,36 @@ def reconcile_wide_dependents_and_non_medical_plans(
                 d_dob = getattr(det_dep, "dob", None)
                 d_role = _s(getattr(det_dep, "role", "")).upper()
                 if dk in existing_keys:
+                    # Sync explicit Domestic Partner (DP) role from wide-format BER onto existing
+                    # Agent-Python-First dependent if it was previously defaulted to CH/SP.
+                    if d_role == "DP":
+                        for ed in existing_deps:
+                            if _norm_first_last(getattr(ed, "first", ""), getattr(ed, "last", "")) == dk:
+                                if _s(getattr(ed, "role", "")).upper() != "DP":
+                                    ed.role = "DP"
+                                    if getattr(det_dep, "rel_raw", ""):
+                                        ed.rel_raw = det_dep.rel_raw
+                                    stats["dp_roles_synced"] = stats.get("dp_roles_synced", 0) + 1
+                                break
                     continue
-                if d_dob is not None and (d_dob, d_role) in existing_dobs:
-                    # Only treat as same dependent if first name also shares prefix (avoid collapsing twins!)
-                    if any(
-                        getattr(ed, "dob", None) == d_dob
-                        and _norm_first_last(getattr(ed, "first", ""), getattr(ed, "last", ""))[0][:3] == dk[0][:3]
-                        for ed in existing_deps
-                    ):
-                        continue
+                if d_dob is not None and any(
+                    getattr(ed, "dob", None) == d_dob
+                    and _norm_first_last(getattr(ed, "first", ""), getattr(ed, "last", ""))[0][:3] == dk[0][:3]
+                    for ed in existing_deps
+                ):
+                    if d_role == "DP":
+                        for ed in existing_deps:
+                            if (
+                                getattr(ed, "dob", None) == d_dob
+                                and _norm_first_last(getattr(ed, "first", ""), getattr(ed, "last", ""))[0][:3] == dk[0][:3]
+                                and _s(getattr(ed, "role", "")).upper() != "DP"
+                            ):
+                                ed.role = "DP"
+                                if getattr(det_dep, "rel_raw", ""):
+                                    ed.rel_raw = det_dep.rel_raw
+                                stats["dp_roles_synced"] = stats.get("dp_roles_synced", 0) + 1
+                                break
+                    continue
                 det_dep.employee = emp
                 det_dep.coverage = cov or getattr(det_dep, "coverage", "")
                 det_dep.plan = getattr(emp, "plan", "") or getattr(det_dep, "plan", "")
@@ -828,5 +854,150 @@ def reconcile_wide_dependents_and_non_medical_plans(
                         break
                 for offset, nd in enumerate(added_for_emp):
                     census.people.insert(insert_at + offset, nd)
+
+    # 4. Live + Offline parity: resolve blank-coverage WO from multi-benefit BER ancillary-only
+    #    elections and legend-verified PEO Schedule A 'W' rows, while flagging Full-Time vs
+    #    Schedule A 'I' (Seasonal/Ineligible) conflicts without coercing them to WO.
+    #    This ensures Agent-Python-First live builds get identical waiver & conflict handling
+    #    to deterministic offline builds (even when refine_non_enrolled_statuses was skipped).
+    blank_active_emps = [
+        e for e in employees
+        if not getattr(e, "invoice_only", False)
+        and not str(getattr(e, "disposition", "") or "").startswith("EXCLUDE_")
+        and not _s(getattr(e, "coverage", ""))
+        and not (_s(getattr(e, "plan", "")) and _s(getattr(e, "plan", "")).upper() not in ("NA", "N/A"))
+    ]
+    if blank_active_emps and docs:
+        # 4a. Parse Schedule A legend-verified W / I rows
+        sched_by_name: dict[tuple[str, str], dict[str, str]] = {}
+        sched_by_last: dict[str, list[tuple[str, dict[str, str]]]] = {}
+        for _d in docs:
+            _txt = getattr(_d, "text", "") or ""
+            if not _txt:
+                continue
+            if not (re.search(r"\bW\s*[-–=:]\s*Waived\b", _txt, re.I) and re.search(r"\bI\s*[-–=:]\s*Ineligible\b", _txt, re.I)):
+                continue
+            _lines = _txt.splitlines()
+            for _li, _ln in enumerate(_lines):
+                _m_row = re.match(r"^\s*\d{2}\s+\d+\s+([A-Z][A-Z'\-]+(?:-[A-Z'\-]+)*),\s*(.+)$", _ln)
+                if not _m_row:
+                    continue
+                _m_cov = re.search(r"\b[BSWM]\s+[YN]\s+([ESCKFIW])\s+\d+(?:\.\d+)?\b", _ln)
+                if not _m_cov:
+                    continue
+                _last_raw = _m_row.group(1).strip()
+                _rest = _m_row.group(2)
+                _m_st = re.search(r"\b[A-Z]{2}\s+\d{5}\b", _rest)
+                _first_part = _rest[:_m_st.start()].strip() if _m_st else ""
+                _first_tok = re.sub(r"[^a-z]", "", (_first_part.split()[0] if _first_part.split() else "").lower())
+                if not _first_tok and _li + 1 < len(_lines):
+                    _m_next = re.match(r"^\s*(?:\d+\s+)?([A-Z][A-Z'\-]{1,})\b", _lines[_li + 1])
+                    if _m_next:
+                        _first_tok = re.sub(r"[^a-z]", "", _m_next.group(1).lower())
+                _last_tok = re.sub(r"[^a-z]", "", _last_raw.lower())
+                _m_wc = re.search(r"\b[A-Z]{2}\s+([FPS])\s+[YN]\s+\d+\s+[SHC]\b", _ln)
+                _info = {
+                    "cov_level": _m_cov.group(1).upper(),
+                    "work_code": _m_wc.group(1).upper() if _m_wc else "",
+                    "source": getattr(_d, "name", "") or "Schedule A",
+                }
+                if _last_tok:
+                    if _first_tok:
+                        sched_by_name[(_first_tok, _last_tok)] = _info
+                    sched_by_last.setdefault(_last_tok, []).append((_first_tok, _info))
+
+        # 4b. Identify employees with active ancillary-only elections on any multi-benefit BER spreadsheet
+        anc_only_keys: set[tuple[str, str]] = set()
+        from census_builder import _is_non_medical
+        for _d in docs:
+            if str(getattr(_d, "ext", "") or "").lower() not in (".xlsx", ".xlsm", ".xls", ".ods", ".csv"):
+                continue
+            for _tbl in (getattr(_d, "tables", None) or []):
+                _df = getattr(_tbl, "df", None)
+                if _df is None or getattr(_df, "empty", True):
+                    continue
+                _hdr = detect_header(_df)
+                if not _hdr:
+                    continue
+                _c = _hdr.columns
+                if not any(k in _c for k in ("full_name", "first_name", "last_name")) or "plan" not in _c:
+                    continue
+                _med_keys_tbl: set[tuple[str, str]] = set()
+                _anc_keys_tbl: set[tuple[str, str]] = set()
+                for _, _ser in body(_df, _hdr).iterrows():
+                    _pl = _s(_ser.iloc[_c["plan"]]) if _c["plan"] < len(_ser) else ""
+                    _pt = _s(_ser.iloc[_c["plan_type"]]) if ("plan_type" in _c and _c["plan_type"] < len(_ser)) else ""
+                    if not _pl and not _pt:
+                        continue
+                    if "first_name" in _c and "last_name" in _c:
+                        _fn = _s(_ser.iloc[_c["first_name"]]) if _c["first_name"] < len(_ser) else ""
+                        _ln = _s(_ser.iloc[_c["last_name"]]) if _c["last_name"] < len(_ser) else ""
+                    else:
+                        _rn = _s(_ser.iloc[_c["full_name"]]) if _c["full_name"] < len(_ser) else ""
+                        _fn, _ln = split_full_name(_rn) if _rn else ("", "")
+                    _k = _norm_first_last(_fn, _ln)
+                    if not (_k[0] and _k[1]):
+                        continue
+                    if _pl.lower() in ("na", "n/a", "none", "waived", "declined"):
+                        continue
+                    if _is_non_medical(_pl, _pt):
+                        _anc_keys_tbl.add(_k)
+                    elif _pl:
+                        _med_keys_tbl.add(_k)
+                if _med_keys_tbl and _anc_keys_tbl:
+                    anc_only_keys |= (_anc_keys_tbl - _med_keys_tbl)
+
+        for emp in blank_active_emps:
+            _emp_wc = f"{getattr(emp, 'worker_category', '')} {getattr(emp, 'job_title', '')} {getattr(emp, 'position_status', '')}".lower()
+            if re.search(r"\b(terminat|inactive|separat|cobra|part[\s\-]?time|pt|seasonal|temp)\b", _emp_wc):
+                continue
+            _ek = _norm_first_last(getattr(emp, "first", ""), getattr(emp, "last", ""))
+            if not _ek[1]:
+                continue
+            _sched_rec = sched_by_name.get(_ek) if _ek[0] else None
+            if _sched_rec is None and _ek[1] in sched_by_last:
+                _same_l = sched_by_last[_ek[1]]
+                if len(_same_l) == 1 and (not _same_l[0][0] or not _ek[0] or _same_l[0][0] == _ek[0]):
+                    _sched_rec = _same_l[0][1]
+
+            _is_sched_inelig = False
+            if _sched_rec:
+                _sc_lvl = _sched_rec.get("cov_level", "")
+                _sc_wc = _sched_rec.get("work_code", "")
+                _sc_src = _sched_rec.get("source", "Schedule A")
+                if _sc_lvl == "I":
+                    _is_sched_inelig = True
+                    _wc_desc = "Seasonal / Ineligible" if _sc_wc == "S" else "Ineligible"
+                    _conflict_msg = (
+                        f"Conflict: census lists Full Time, but {_sc_src} lists {_wc_desc} (Coverage Level I) "
+                        f"- please confirm employment status and medical eligibility."
+                    )
+                    if not any("Coverage Level I" in str(nt) for nt, _ in (getattr(emp, "notes", None) or [])):
+                        emp.note(_conflict_msg, red=True)
+                    _email_conflict = f"{emp.display}: {_conflict_msg}"
+                    if hasattr(census, "census_notes") and _email_conflict not in census.census_notes:
+                        census.census_notes.append(_email_conflict)
+                elif _sc_lvl == "W" and _sc_wc != "P":
+                    emp.coverage = "WO"
+                    emp.plan = "NA"
+                    if not getattr(emp, "cobra", ""):
+                        emp.cobra = "N"
+                    emp.disposition = "RETAIN_MEDICAL_STATUS"
+                    emp.eligibility_status = "WAIVED"
+                    if not getattr(emp, "waive_reason", ""):
+                        emp.waive_reason = f"Waived on {_sc_src} (Coverage Level W)"
+                    stats["waived_reconciled"] = stats.get("waived_reconciled", 0) + 1
+                    continue
+
+            if not _is_sched_inelig and _ek in anc_only_keys:
+                emp.coverage = "WO"
+                emp.plan = "NA"
+                if not getattr(emp, "cobra", ""):
+                    emp.cobra = "N"
+                emp.disposition = "RETAIN_MEDICAL_STATUS"
+                emp.eligibility_status = "WAIVED"
+                if not getattr(emp, "waive_reason", ""):
+                    emp.waive_reason = "Elected ancillary benefits only (no medical election on benefit enrollment report)"
+                stats["waived_reconciled"] = stats.get("waived_reconciled", 0) + 1
 
     return stats

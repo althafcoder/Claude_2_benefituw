@@ -1130,6 +1130,50 @@ def test_peo_dp_mar_plan_linking_waived_and_fillable_rfp_fein(tmp_path):
     assert "fein" not in comp_txt
     assert "quinn epsilon" in comp_txt and "seasonal / ineligible" in comp_txt
 
+    # 5. Live Agent-Python-First parity: simulate a census built directly by Python Sandbox
+    #    (skipping build_census & refine_non_enrolled_statuses) where DP was mis-tagged as CH,
+    #    ancillary-only / Schedule A 'W' employees were left blank, Schedule A 'I' had no conflict note,
+    #    and py_first_invoices carried 'UHC Health FSA' + 'Client ID - 99999'.
+    from models import Census, Person
+    from rules.s09_s21_status_precedence import reconcile_wide_dependents_and_non_medical_plans
+
+    live_alpha = Person("EE", "Jordan", "Alpha", dob=date(1988, 4, 10), gender="M", zip="93065",
+                        coverage="ES", plan="UHC Choice Plus PPO 500 (90%)", worker_category="Full Time")
+    live_dp_wrong = Person("CH", "Taylor", "Alpha", dob=date(1989, 5, 12), gender="F", zip="93065",
+                           coverage="ES", plan="UHC Choice Plus PPO 500 (90%)", rel_raw="Child")
+    live_dp_wrong.employee = live_alpha
+    live_alpha.dependents = [live_dp_wrong]
+    live_gamma = Person("EE", "Casey", "Gamma", dob=date(1985, 9, 20), gender="M", zip="93065",
+                        coverage="", plan="UHC Health FSA", worker_category="Full Time")
+    live_delta = Person("EE", "Riley", "Delta", dob=date(1992, 11, 12), gender="F", zip="93065",
+                        coverage="", plan="", worker_category="Full Time")
+    live_eps = Person("EE", "Quinn", "Epsilon", dob=date(2001, 2, 3), gender="F", zip="93065",
+                      coverage="", plan="", worker_category="Full Time")
+    live_census = Census(people=[live_alpha, live_dp_wrong, live_gamma, live_delta, live_eps])
+    live_invs = [
+        InvoiceRecord(first="Jordan", last="Alpha", raw_name="Alpha, Jordan", tier="ES",
+                      plan="UHC Choice Plus PPO 500 (90%)", premium=0.0, status="Active"),
+        InvoiceRecord(first="Casey", last="Gamma", raw_name="Gamma, Casey", tier="EE",
+                      plan="UHC Health FSA", premium=50.0, status="Active"),
+        InvoiceRecord(first="Client", last="ID - 99999", raw_name="Client ID - 99999", tier="EE",
+                      plan="UHC Choice Plus PPO 500 (90%)", premium=0.0, status="Active"),
+    ]
+    # Add a 2nd wide dependent slot to ber_doc so Stage 4.1B treats it as multi-slot wide BER (just like Insperity BER)
+    ber_rows_2 = [r + ([None, None, None, None] if i > 0 else ["Dependent 2 Name", "Dependent 2 Relationship", "Dependent 2 DOB", "Dependent 2 Gender"]) for i, r in enumerate(ber_rows)]
+    ber_doc_2 = RawDoc(path=Path("Benefit_Enrollment_Report.xlsx"), ext=".xlsx", text="Reported by Insperity on: 12/01/2026", tables=[RawTable(name="Detail", df=pd.DataFrame(ber_rows_2))])
+
+    live_stats = reconcile_wide_dependents_and_non_medical_plans(live_census, [c_doc, ber_doc_2, sa_doc], live_invs)
+    assert live_dp_wrong.role == "DP"
+    assert live_stats["dp_roles_synced"] == 1
+    assert live_stats["inv_non_med_removed"] == 2
+    assert len(live_invs) == 1 and live_invs[0].last == "Alpha"
+    assert live_gamma.coverage == "WO"
+    assert live_delta.coverage == "WO"
+    assert live_eps.coverage == ""
+    assert any("Coverage Level I" in str(n) for n, _ in live_eps.notes)
+    assert any("Quinn Epsilon" in cn and "Coverage Level I" in cn for cn in live_census.census_notes)
+
+
 
 
 

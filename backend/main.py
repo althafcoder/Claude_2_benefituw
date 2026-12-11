@@ -324,6 +324,25 @@ def _run_pipeline_impl(
                     )
                     break
 
+    # Universal Multi-Role Renewal Schedule Tagging:
+    # Ensure side-by-side current/renewal allocation rate schedules (e.g. Medical Allocation Report / MAR)
+    # are always available in roles["renewal"] even if a Blueprint tagged them as invoice/census/unknown.
+    _MAR_RENEWAL_RE = re.compile(
+        r"(?:current\s+monthly\s+alloc|new\s+monthly\s+alloc|medical\s+allocation\s+report|"
+        r"renewal\s+(?:rate|premium)\s+schedule|proposed\s+renewal\s+rates?)",
+        re.I,
+    )
+    for _d_ren_cand in docs:
+        if _d_ren_cand in roles["renewal"] or is_comparison_output_doc(_d_ren_cand) or is_wage_document(_d_ren_cand):
+            continue
+        _ren_blob = f"{_d_ren_cand.name}\n{(_d_ren_cand.text or '')[:6000]}"
+        if _MAR_RENEWAL_RE.search(_ren_blob):
+            roles["renewal"].append(_d_ren_cand)
+            log.info(
+                "      * [MULTI-ROLE] %-33s -> also tagged as 'renewal' (side-by-side current/renewal rate schedule)",
+                _d_ren_cand.name,
+            )
+
     # Unknown files that contain a census-looking table are still used (never ignore a genuine census file)
     unknown_docs = list(roles.get("unknown", []))
     for unk in unknown_docs:
@@ -668,8 +687,9 @@ def _run_pipeline_impl(
         if any(_wd_stats.values()):
             recalculate_row_numbers(census)
             log.info(
-                "      * Section 9/17 wide-dep & non-medical reconciliation: wide_deps_added=%d, non_med_cleared=%d, inv_non_med_removed=%d, seasonal_excluded=%d",
-                _wd_stats["wide_deps_added"], _wd_stats["non_med_cleared"],
+                "      * Section 9/17 wide-dep & non-medical reconciliation: wide_deps_added=%d, dp_roles_synced=%d, waived_reconciled=%d, non_med_cleared=%d, inv_non_med_removed=%d, seasonal_excluded=%d",
+                _wd_stats["wide_deps_added"], _wd_stats.get("dp_roles_synced", 0),
+                _wd_stats.get("waived_reconciled", 0), _wd_stats["non_med_cleared"],
                 _wd_stats["inv_non_med_removed"], _wd_stats["seasonal_excluded"],
             )
 
